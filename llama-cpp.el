@@ -357,9 +357,11 @@ MODEL-PATH is the final canonical path for the merged GGUF."
    ((string-match-p "finished\\|exited abnormally" event)
     (if (string-match-p "exited abnormally" event)
         (progn
-          (message "Download failed: %s" event)
+          (message "Download failed: %s" (string-trim event))
+          (pop-to-buffer llama-cpp--download-buffer-name)
           (setq llama-cpp--download-queue nil
-                llama-cpp--download-model nil))
+                llama-cpp--download-model nil
+                llama-cpp--start-after-download nil))
       (llama-cpp--download-next-file info model-dir model-path)))))
 
 (defun llama-cpp--finalize-download (info model-dir model-path)
@@ -393,6 +395,49 @@ MODEL-PATH is the final canonical path for the merged GGUF."
                              (llama-cpp-start-server-async pending-start)))
                        (when (string-match-p "exited abnormally" event)
                          (message "Merge failed: %s" event)))))))))
+
+(defun llama-cpp--download-model-sync (model)
+  "Download MODEL synchronously, blocking until complete.
+Shows a progress message and pops the download buffer on error."
+  (let* ((info (llama-cpp-model-info model))
+         (model-path (llama-cpp-model-path model))
+         (model-dir (llama-cpp-model-dir model))
+         (files (plist-get info :files))
+         (repo (plist-get info :repo))
+         (buf (get-buffer-create llama-cpp--download-buffer-name)))
+    (llama-cpp--ensure-download-deps)
+    (make-directory model-dir t)
+    (dolist (file files)
+      (message "Downloading %s from %s..." file repo)
+      (with-current-buffer buf (erase-buffer))
+      (let ((exit-code (call-process llama-cpp-hf-cli-program
+                                     nil buf nil
+                                     "download" repo file
+                                     "--local-dir" model-dir)))
+        (unless (eq exit-code 0)
+          (let ((output (with-current-buffer buf (buffer-string))))
+            (pop-to-buffer buf)
+            (error "Download failed (exit code %d): %s\n%s"
+                   exit-code file output)))))
+    ;; Rename or merge
+    (if (= (length files) 1)
+        (let* ((downloaded-path (expand-file-name (car files) model-dir))
+               (canonical-name (file-name-nondirectory model-path)))
+          (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
+            (rename-file downloaded-path model-path))
+          (message "Download complete: %s" model-path))
+      (llama-cpp--ensure-split-dep)
+      (with-current-buffer buf (erase-buffer))
+      (let ((first-file (expand-file-name (car files) model-dir)))
+        (message "Merging split files...")
+        (let ((exit-code (call-process llama-cpp-split-program
+                                       nil buf nil
+                                       "--merge" first-file model-path)))
+          (unless (eq exit-code 0)
+            (let ((output (with-current-buffer buf (buffer-string))))
+              (pop-to-buffer buf)
+              (error "Merge failed (exit code %d):\n%s" exit-code output)))
+          (message "Merge complete: %s" model-path))))))
 
 
 ;; ── Server Lifecycle ─────────────────────────────────────────────────────
@@ -507,7 +552,8 @@ Interactively, prompt for MODEL."
 (defun llama-cpp-ensure-server ()
   "Start llama-server if not already running.
 Prompts for model selection. If the model is not downloaded, offers
-to download it first. Starts asynchronously when called non-interactively."
+to download it first. Blocks until the server is ready so the gptel
+backend is configured before the caller proceeds."
   (interactive)
   (if (and llama-cpp--process (process-live-p llama-cpp--process))
       (message "Server already running with model %s on port %d"
@@ -515,16 +561,9 @@ to download it first. Starts asynchronously when called non-interactively."
     (let ((model (llama-cpp--read-model "Start server with model: ")))
       (unless (llama-cpp-model-downloaded-p model)
         (if (yes-or-no-p (format "Model %s not downloaded. Download now? " model))
-            (progn
-              (setq llama-cpp--start-after-download model)
-              (llama-cpp-download-model model))
+            (llama-cpp--download-model-sync model)
           (error "Model %s is required but not downloaded" model)))
-      ;; If download was async, the file may not exist yet — start sync when
-      ;; it finishes. For already-downloaded models, start right away.
-      (when (llama-cpp-model-downloaded-p model)
-        (if (called-interactively-p 'any)
-            (llama-cpp-start-server model)
-          (llama-cpp-start-server-async model))))))
+      (llama-cpp-start-server model))))
 
 
 ;; ── Async Server Start ──────────────────────────────────────────────────
