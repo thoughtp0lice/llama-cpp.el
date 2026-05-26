@@ -166,6 +166,10 @@ On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
 (defvar llama-cpp--download-model nil
   "Symbol of the model currently being downloaded.")
 
+(defvar llama-cpp--server-ready-hook nil
+  "Hook run when llama-server becomes ready. Each function is called with
+no arguments and then removed from the hook.")
+
 (defvar llama-cpp--start-after-download nil
   "If non-nil, start the server asynchronously after download completes.")
 
@@ -398,62 +402,6 @@ MODEL-PATH is the final canonical path for the merged GGUF."
                        (when (string-match-p "exited abnormally" event)
                          (message "Merge failed: %s" event)))))))))
 
-(defun llama-cpp--download-model-sync (model)
-  "Download MODEL synchronously, blocking until complete.
-Shows a progress message and pops the download buffer on error."
-  (let* ((info (llama-cpp-model-info model))
-         (model-path (llama-cpp-model-path model))
-         (model-dir (llama-cpp-model-dir model))
-         (files (plist-get info :files))
-         (repo (plist-get info :repo))
-         (buf (get-buffer-create llama-cpp--download-buffer-name))
-         (stderr-file (make-temp-file "llama-cpp-stderr")))
-    (unwind-protect
-        (progn
-          (llama-cpp--ensure-download-deps)
-          (make-directory model-dir t)
-          (dolist (file files)
-            (message "Downloading %s from %s..." file repo)
-            (with-current-buffer buf (erase-buffer))
-            (let ((exit-code (call-process llama-cpp-hf-cli-program
-                                           nil (list buf stderr-file) nil
-                                           "download" repo file
-                                           "--local-dir" model-dir)))
-              (llama-cpp--append-stderr buf stderr-file)
-              (unless (eq exit-code 0)
-                (let ((output (with-current-buffer buf (buffer-string))))
-                  (pop-to-buffer buf)
-                  (error "Download failed (exit code %d): %s\n%s"
-                         exit-code file output)))))
-          ;; Rename or merge
-          (if (= (length files) 1)
-              (let* ((downloaded-path (expand-file-name (car files) model-dir))
-                     (canonical-name (file-name-nondirectory model-path)))
-                (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
-                  (rename-file downloaded-path model-path))
-                (message "Download complete: %s" model-path))
-            (llama-cpp--ensure-split-dep)
-            (with-current-buffer buf (erase-buffer))
-            (let ((first-file (expand-file-name (car files) model-dir)))
-              (message "Merging split files...")
-              (let ((exit-code (call-process llama-cpp-split-program
-                                             nil (list buf stderr-file) nil
-                                             "--merge" first-file model-path)))
-                (llama-cpp--append-stderr buf stderr-file)
-                (unless (eq exit-code 0)
-                  (let ((output (with-current-buffer buf (buffer-string))))
-                    (pop-to-buffer buf)
-                    (error "Merge failed (exit code %d):\n%s" exit-code output)))
-                (message "Merge complete: %s" model-path)))))
-      (delete-file stderr-file t))))
-
-(defun llama-cpp--append-stderr (buf stderr-file)
-  "Append contents of STDERR-FILE into BUF."
-  (when (file-exists-p stderr-file)
-    (with-current-buffer buf
-      (goto-char (point-max))
-      (insert-file-contents stderr-file))
-    (delete-file stderr-file t)))
 
 
 ;; ── Server Lifecycle ─────────────────────────────────────────────────────
@@ -507,9 +455,7 @@ Interactively, prompt for MODEL."
     (setq llama-cpp--port port
           llama-cpp--model model)
     (message "Starting llama-server on port %d with model %s..." port model)
-    (llama-cpp--wait-for-health port)
-    (llama-cpp--update-gptel-backend port model)
-    (message "llama-server ready on port %d" port)))
+    (llama-cpp--wait-for-health-async port model)))
 
 ;;;###autoload
 (defun llama-cpp-stop-server ()
@@ -568,18 +514,21 @@ Interactively, prompt for MODEL."
 (defun llama-cpp-ensure-server ()
   "Start llama-server if not already running.
 Prompts for model selection. If the model is not downloaded, offers
-to download it first. Blocks until the server is ready so the gptel
-backend is configured before the caller proceeds."
+to download it first. Everything runs asynchronously — Emacs stays
+responsive. Callers can add functions to `llama-cpp--server-ready-hook'
+to be notified when the server is ready."
   (interactive)
   (if (and llama-cpp--process (process-live-p llama-cpp--process))
       (message "Server already running with model %s on port %d"
                llama-cpp--model llama-cpp--port)
     (let ((model (llama-cpp--read-model "Start server with model: ")))
-      (unless (llama-cpp-model-downloaded-p model)
+      (if (llama-cpp-model-downloaded-p model)
+          (llama-cpp-start-server-async model)
         (if (yes-or-no-p (format "Model %s not downloaded. Download now? " model))
-            (llama-cpp--download-model-sync model)
-          (error "Model %s is required but not downloaded" model)))
-      (llama-cpp-start-server model))))
+            (progn
+              (setq llama-cpp--start-after-download model)
+              (llama-cpp-download-model model))
+          (error "Model %s is required but not downloaded" model))))))
 
 
 ;; ── Async Server Start ──────────────────────────────────────────────────
@@ -630,16 +579,25 @@ health in the background. Updates gptel backend when ready."
 
 (defun llama-cpp--wait-for-health-async (port model)
   "Poll health endpoint on PORT asynchronously.
-Updates gptel backend when server is ready."
+Updates gptel backend when server is ready, then runs the ready hook."
   (cond
    ((not (process-live-p llama-cpp--process))
     (message "llama-server process died during startup. Check *llama-server* buffer"))
    ((llama-cpp--check-health port)
     (llama-cpp--update-gptel-backend port model)
-    (message "llama-server ready on port %d" port))
+    (message "llama-server ready on port %d" port)
+    (llama-cpp--run-ready-hook))
    (t
     (run-at-time llama-cpp-health-interval nil
                  #'llama-cpp--wait-for-health-async port model))))
+
+(defun llama-cpp--run-ready-hook ()
+  "Run and clear `llama-cpp--server-ready-hook'."
+  (dolist (fn llama-cpp--server-ready-hook)
+    (condition-case err
+        (funcall fn)
+      (error "llama-cpp ready hook error: %s" (error-message-string err))))
+  (setq llama-cpp--server-ready-hook nil))
 
 
 ;; ── Server Internals ─────────────────────────────────────────────────────
@@ -653,21 +611,6 @@ Updates gptel backend when server is ready."
       (setq llama-cpp--process nil
             llama-cpp--port nil
             llama-cpp--model nil))))
-
-(defun llama-cpp--wait-for-health (port)
-  "Poll the health endpoint on PORT until it returns 200.
-Times out after `llama-cpp-health-timeout' seconds."
-  (let ((deadline (+ (float-time) llama-cpp-health-timeout))
-        (healthy nil))
-    (while (and (not healthy)
-                (> deadline (float-time)))
-      (when (not (process-live-p llama-cpp--process))
-        (error "llama-server process died during startup. Check *llama-server* buffer"))
-      (setq healthy (llama-cpp--check-health port))
-      (unless healthy
-        (sleep-for llama-cpp-health-interval)))
-    (unless healthy
-      (error "Timed out waiting for llama-server health check on port %d" port))))
 
 (defun llama-cpp--check-health (port)
   "Check health endpoint on PORT. Return t if healthy, nil otherwise."
