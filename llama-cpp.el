@@ -273,20 +273,21 @@ Returns `llama-cpp-default-gpu-layers' when non-nil."
 ;; ── Dependency Checks ────────────────────────────────────────────────────
 
 (defun llama-cpp--ensure-dep (program install-command &optional no-error)
-  "Check that PROGRAM is installed; prompt to install via INSTALL-COMMAND if not.
+  "Check that PROGRAM is installed; prompt to install if not.
+Offers the default INSTALL-COMMAND but lets the user edit it.
 When NO-ERROR is non-nil, return nil instead of erroring on decline."
   (if (executable-find program)
       t
-    (if (yes-or-no-p (format "%s not found. Install with: %s? " program install-command))
-        (progn
-          (message "Installing %s..." program)
-          (let ((exit-code (call-process-shell-command install-command nil nil nil)))
-            (if (eq exit-code 0)
-                (message "%s installed successfully" program)
-              (error "Installation failed (exit code %d): %s" exit-code install-command))))
-      (if no-error
-          nil
-        (error "%s is required but not installed" program)))))
+    (let* ((default-cmd install-command)
+           (cmd (read-string (format "%s not found. Install command: " program)
+                             default-cmd)))
+      (if (string-empty-p cmd)
+          (if no-error nil (error "%s is required but not installed" program))
+        (message "Installing %s..." program)
+        (let ((exit-code (call-process-shell-command cmd nil nil nil)))
+          (if (eq exit-code 0)
+              (message "%s installed successfully" program)
+            (error "Installation failed (exit code %d): %s" exit-code cmd)))))))
 
 (defun llama-cpp--ensure-server-deps ()
   "Check that llama-server is installed; prompt to install if not."
