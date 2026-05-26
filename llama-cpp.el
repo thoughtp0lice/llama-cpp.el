@@ -109,7 +109,7 @@ When nil, auto-detect based on hardware."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-install-hf-cli-command "pip install huggingface_hub"
+(defcustom llama-cpp-install-hf-cli-command "pip3 install huggingface_hub"
   "Shell command to install huggingface-cli."
   :type 'string
   :group 'llama-cpp)
