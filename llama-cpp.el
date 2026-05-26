@@ -22,7 +22,7 @@
 ;;
 ;; External tools required:
 ;;   - llama-server (from llama.cpp)
-;;   - huggingface-cli (for downloads)
+;;   - curl (for GGUF downloads)
 ;;   - llama-gguf-split (for split-file model merges)
 
 ;;; Code:
@@ -77,9 +77,8 @@ When nil, auto-detect based on hardware."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-hf-cli-program "hf"
-  "Path to the HuggingFace CLI executable.
-The new `hf' command replaces the deprecated `huggingface-cli'."
+(defcustom llama-cpp-curl-program "curl"
+  "Path to the curl executable for downloading GGUF files."
   :type 'string
   :group 'llama-cpp)
 
@@ -110,8 +109,10 @@ The new `hf' command replaces the deprecated `huggingface-cli'."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-install-hf-cli-command "pip3 install -U huggingface_hub"
-  "Shell command to install the HuggingFace CLI (hf)."
+(defcustom llama-cpp-install-curl-command
+  (cond ((eq system-type 'darwin) "brew install curl")
+        ((eq system-type 'gnu/linux) "sudo apt install curl"))
+  "Shell command to install curl."
   :type 'string
   :group 'llama-cpp)
 
@@ -306,9 +307,9 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
                          llama-cpp-install-llama-cpp-command))
 
 (defun llama-cpp--ensure-download-deps ()
-  "Check that huggingface-cli is installed; prompt to install if not."
-  (llama-cpp--ensure-dep llama-cpp-hf-cli-program
-                         llama-cpp-install-hf-cli-command))
+  "Check that curl is installed; prompt to install if not."
+  (llama-cpp--ensure-dep llama-cpp-curl-program
+                         llama-cpp-install-curl-command))
 
 (defun llama-cpp--ensure-split-dep ()
   "Check that llama-gguf-split is installed; prompt to install if not."
@@ -337,64 +338,64 @@ Interactively, prompt with completing-read."
       (llama-cpp--download-next-file info model-dir model-path))))
 
 (defun llama-cpp--download-next-file (info model-dir model-path)
-  "Download the next file from the download queue.
+  "Download the next file from the download queue using curl.
 INFO is the model plist, MODEL-DIR is the target directory,
 MODEL-PATH is the final canonical path for the merged GGUF."
   (if (null llama-cpp--download-queue)
       (llama-cpp--finalize-download info model-dir model-path)
     (let* ((file (pop llama-cpp--download-queue))
            (repo (plist-get info :repo))
+           (url (format "https://huggingface.co/%s/resolve/main/%s" repo file))
+           (dest (expand-file-name file model-dir))
+           (part-file (concat dest ".part"))
            (buf (get-buffer-create llama-cpp--download-buffer-name)))
       (with-current-buffer buf (erase-buffer))
       (display-buffer buf '(display-buffer-pop-up-window))
       (message "Downloading %s from %s..." file repo)
-      (let ((proc (make-process
-                   :name "llama-cpp-download"
-                   :buffer buf
-                   :command (list llama-cpp-hf-cli-program
-                                  "download" repo file
-                                  "--local-dir" model-dir)
-                   :sentinel (lambda (_proc event)
-                               (llama-cpp--download-sentinel
-                                event info model-dir model-path))
-                   :filter #'llama-cpp--download-filter)))
-        (set-process-sentinel proc
-                              (lambda (_proc event)
-                                (llama-cpp--download-sentinel
-                                 event info model-dir model-path)))))))
+      (make-process
+       :name "llama-cpp-download"
+       :buffer buf
+       :command (list llama-cpp-curl-program "-L" "--progress-bar"
+                      "-o" part-file url)
+       :sentinel (lambda (_proc event)
+                   (llama-cpp--download-sentinel
+                    event info model-dir model-path dest part-file))
+       :filter #'llama-cpp--download-filter
+       :stderr buf)))))
 
 (defun llama-cpp--download-filter (proc output)
-  "Process filter for download. Handle \\r progress bars from hf CLI."
+  "Process filter for download. Handle \\r progress bars from curl."
   (when (buffer-live-p (process-buffer proc))
     (with-current-buffer (process-buffer proc)
       (let ((inhibit-read-only t))
-        ;; If output contains \r, replace the last line
         (if (string-match-p "\r" output)
-            (let ((lines (split-string output "\r" t)))
-              ;; Delete the last line (it's about to be overwritten)
+            (let ((segments (split-string output "\r" t)))
               (when (> (buffer-size) 0)
                 (goto-char (point-max))
                 (delete-region (line-beginning-position) (point)))
-              ;; Insert the final segment (latest progress)
-              (dolist (line lines)
-                (unless (string-empty-p line)
+              (dolist (seg segments)
+                (unless (string-empty-p seg)
                   (goto-char (point-max))
-                  (insert line))))
+                  (insert seg))))
           (goto-char (point-max))
           (insert output))))))
 
-(defun llama-cpp--download-sentinel (event info model-dir model-path)
-  "Handle download process EVENT. Continue queue or finalize."
+(defun llama-cpp--download-sentinel (event info model-dir model-path dest part-file)
+  "Handle download process EVENT. Continue queue or finalize.
+DEST is the final filename for this download, PART-FILE is the temp path."
   (cond
-   ((string-match-p "finished\\|exited abnormally" event)
-    (if (string-match-p "exited abnormally" event)
-        (progn
-          (message "Download failed: %s" (string-trim event))
-          (pop-to-buffer llama-cpp--download-buffer-name)
-          (setq llama-cpp--download-queue nil
-                llama-cpp--download-model nil
-                llama-cpp--start-after-download nil))
-      (llama-cpp--download-next-file info model-dir model-path)))))
+   ((string-match-p "finished" event)
+    (when (file-exists-p part-file)
+      (rename-file part-file dest t))
+    (llama-cpp--download-next-file info model-dir model-path))
+   ((string-match-p "exited abnormally" event)
+    (message "Download failed: %s" (string-trim event))
+    (pop-to-buffer llama-cpp--download-buffer-name)
+    (when (file-exists-p part-file)
+      (delete-file part-file))
+    (setq llama-cpp--download-queue nil
+          llama-cpp--download-model nil
+          llama-cpp--start-after-download nil))))
 
 (defun llama-cpp--finalize-download (info model-dir model-path)
   "Rename or merge downloaded files into MODEL-PATH."
