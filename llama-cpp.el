@@ -406,40 +406,54 @@ Shows a progress message and pops the download buffer on error."
          (model-dir (llama-cpp-model-dir model))
          (files (plist-get info :files))
          (repo (plist-get info :repo))
-         (buf (get-buffer-create llama-cpp--download-buffer-name)))
-    (llama-cpp--ensure-download-deps)
-    (make-directory model-dir t)
-    (dolist (file files)
-      (message "Downloading %s from %s..." file repo)
-      (with-current-buffer buf (erase-buffer))
-      (let ((exit-code (call-process llama-cpp-hf-cli-program
-                                     nil (list buf buf) nil
-                                     "download" repo file
-                                     "--local-dir" model-dir)))
-        (unless (eq exit-code 0)
-          (let ((output (with-current-buffer buf (buffer-string))))
-            (pop-to-buffer buf)
-            (error "Download failed (exit code %d): %s\n%s"
-                   exit-code file output)))))
-    ;; Rename or merge
-    (if (= (length files) 1)
-        (let* ((downloaded-path (expand-file-name (car files) model-dir))
-               (canonical-name (file-name-nondirectory model-path)))
-          (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
-            (rename-file downloaded-path model-path))
-          (message "Download complete: %s" model-path))
-      (llama-cpp--ensure-split-dep)
-      (with-current-buffer buf (erase-buffer))
-      (let ((first-file (expand-file-name (car files) model-dir)))
-        (message "Merging split files...")
-        (let ((exit-code (call-process llama-cpp-split-program
-                                       nil (list buf buf) nil
-                                       "--merge" first-file model-path)))
-          (unless (eq exit-code 0)
-            (let ((output (with-current-buffer buf (buffer-string))))
-              (pop-to-buffer buf)
-              (error "Merge failed (exit code %d):\n%s" exit-code output)))
-          (message "Merge complete: %s" model-path))))))
+         (buf (get-buffer-create llama-cpp--download-buffer-name))
+         (stderr-file (make-temp-file "llama-cpp-stderr")))
+    (unwind-protect
+        (progn
+          (llama-cpp--ensure-download-deps)
+          (make-directory model-dir t)
+          (dolist (file files)
+            (message "Downloading %s from %s..." file repo)
+            (with-current-buffer buf (erase-buffer))
+            (let ((exit-code (call-process llama-cpp-hf-cli-program
+                                           nil (list buf stderr-file) nil
+                                           "download" repo file
+                                           "--local-dir" model-dir)))
+              (llama-cpp--append-stderr buf stderr-file)
+              (unless (eq exit-code 0)
+                (let ((output (with-current-buffer buf (buffer-string))))
+                  (pop-to-buffer buf)
+                  (error "Download failed (exit code %d): %s\n%s"
+                         exit-code file output)))))
+          ;; Rename or merge
+          (if (= (length files) 1)
+              (let* ((downloaded-path (expand-file-name (car files) model-dir))
+                     (canonical-name (file-name-nondirectory model-path)))
+                (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
+                  (rename-file downloaded-path model-path))
+                (message "Download complete: %s" model-path))
+            (llama-cpp--ensure-split-dep)
+            (with-current-buffer buf (erase-buffer))
+            (let ((first-file (expand-file-name (car files) model-dir)))
+              (message "Merging split files...")
+              (let ((exit-code (call-process llama-cpp-split-program
+                                             nil (list buf stderr-file) nil
+                                             "--merge" first-file model-path)))
+                (llama-cpp--append-stderr buf stderr-file)
+                (unless (eq exit-code 0)
+                  (let ((output (with-current-buffer buf (buffer-string))))
+                    (pop-to-buffer buf)
+                    (error "Merge failed (exit code %d):\n%s" exit-code output)))
+                (message "Merge complete: %s" model-path)))))
+      (delete-file stderr-file t))))
+
+(defun llama-cpp--append-stderr (buf stderr-file)
+  "Append contents of STDERR-FILE into BUF."
+  (when (file-exists-p stderr-file)
+    (with-current-buffer buf
+      (goto-char (point-max))
+      (insert-file-contents stderr-file))
+    (delete-file stderr-file t)))
 
 
 ;; ── Server Lifecycle ─────────────────────────────────────────────────────
