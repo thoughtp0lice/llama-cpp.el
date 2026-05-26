@@ -103,9 +103,10 @@ When nil, auto-detect based on hardware."
   :group 'llama-cpp)
 
 (defcustom llama-cpp-install-llama-cpp-command
-  (cond ((eq system-type 'darwin) "brew install llama.cpp")
-        ((eq system-type 'gnu/linux) "sudo apt install llama.cpp || conda install -c conda-forge llama.cpp"))
-  "Shell command to install llama.cpp (provides llama-server and llama-gguf-split)."
+  "git clone https://github.com/ggml-org/llama.cpp /tmp/llama.cpp && cd /tmp/llama.cpp && cmake -B build -DGGML_METAL=ON && cmake --build build --config Release -j$(nproc) && cp build/bin/llama-server /usr/local/bin/ && cp build/bin/llama-gguf-split /usr/local/bin/ && rm -rf /tmp/llama.cpp"
+  "Shell command to build llama.cpp from source (provides llama-server and llama-gguf-split).
+Building from source is required for Mamba/SSM model support (e.g. Qwen3.5).
+The user can edit this command when prompted — adjust paths and flags as needed."
   :type 'string
   :group 'llama-cpp)
 
