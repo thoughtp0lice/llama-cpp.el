@@ -15,15 +15,19 @@
 ;; Provides model registry, GGUF download, server lifecycle management,
 ;; automatic hardware detection, and optional gptel integration.
 ;;
+;; The package builds and uses its own local llama.cpp in <gguf-dir>/llama.cpp/,
+;; so no system-wide installation is needed. This ensures Mamba/SSM model
+;; support (required by Qwen3.5 and similar hybrid architectures).
+;;
 ;; Quick start:
+;;   M-x llama-cpp-build          - build llama.cpp from source (first time)
 ;;   M-x llama-cpp-download-model  - download a GGUF model
 ;;   M-x llama-cpp-start-server    - start llama-server with a model
 ;;   M-x llama-cpp-stop-server     - stop the running server
 ;;
 ;; External tools required:
-;;   - llama-server (from llama.cpp)
+;;   - cmake, gcc/git (for building llama.cpp)
 ;;   - curl (for GGUF downloads)
-;;   - llama-gguf-split (for split-file model merges)
 
 ;;; Code:
 
@@ -44,7 +48,7 @@
   :group 'tools)
 
 (defcustom llama-cpp-gguf-dir nil
-  "Directory for storing GGUF model files.
+  "Directory for storing GGUF model files and the local llama.cpp build.
 When nil, uses $GGUF_DIR env var or falls back to ~/.gguf."
   :type '(choice (directory :tag "Directory")
                  (const :tag "Use $GGUF_DIR or ~/.gguf" nil))
@@ -72,9 +76,11 @@ When nil, auto-detect based on hardware."
                  (const :tag "Auto-detect" nil))
   :group 'llama-cpp)
 
-(defcustom llama-cpp-server-program "llama-server"
-  "Path to the llama-server executable."
-  :type 'string
+(defcustom llama-cpp-server-program nil
+  "Path to the llama-server executable.
+When nil, resolves to <gguf-dir>/llama.cpp/bin/llama-server."
+  :type '(choice (file :tag "Executable path")
+                 (const :tag "Use local build" nil))
   :group 'llama-cpp)
 
 (defcustom llama-cpp-curl-program "curl"
@@ -82,9 +88,11 @@ When nil, auto-detect based on hardware."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-split-program "llama-gguf-split"
-  "Path to the llama-gguf-split executable."
-  :type 'string
+(defcustom llama-cpp-split-program nil
+  "Path to the llama-gguf-split executable.
+When nil, resolves to <gguf-dir>/llama.cpp/bin/llama-gguf-split."
+  :type '(choice (file :tag "Executable path")
+                 (const :tag "Use local build" nil))
   :group 'llama-cpp)
 
 (defcustom llama-cpp-health-timeout 120.0
@@ -102,11 +110,12 @@ When nil, auto-detect based on hardware."
   :type 'symbol
   :group 'llama-cpp)
 
-(defcustom llama-cpp-install-llama-cpp-command
-  "git clone https://github.com/ggml-org/llama.cpp /tmp/llama.cpp && cd /tmp/llama.cpp && cmake -B build -DGGML_METAL=ON && cmake --build build --config Release -j$(nproc) && cp build/bin/llama-server /usr/local/bin/ && cp build/bin/llama-gguf-split /usr/local/bin/ && rm -rf /tmp/llama.cpp"
-  "Shell command to build llama.cpp from source (provides llama-server and llama-gguf-split).
-Building from source is required for Mamba/SSM model support (e.g. Qwen3.5).
-The user can edit this command when prompted — adjust paths and flags as needed."
+(defcustom llama-cpp-cmake-flags
+  (cond ((eq system-type 'darwin) "-DGGML_METAL=ON")
+        ((eq system-type 'gnu/linux) "-DGGML_CUDA=ON"))
+  "CMake flags for building llama.cpp from source.
+Used by `llama-cpp-build'. Adjust for your hardware
+(e.g. -DGGML_CUDA=ON, -DGGML_METAL=ON, -DGGML_HIPBLAS=ON)."
   :type 'string
   :group 'llama-cpp)
 
@@ -189,6 +198,22 @@ no arguments and then removed from the hook.")
   (or llama-cpp-gguf-dir
       (getenv "GGUF_DIR")
       (expand-file-name "~/.gguf")))
+
+(defun llama-cpp--build-dir ()
+  "Return the local llama.cpp build directory."
+  (expand-file-name "llama.cpp" (llama-cpp--gguf-dir)))
+
+(defun llama-cpp--server-program ()
+  "Resolve the llama-server executable path.
+Uses `llama-cpp-server-program' if set, otherwise the local build."
+  (or llama-cpp-server-program
+      (expand-file-name "bin/llama-server" (llama-cpp--build-dir))))
+
+(defun llama-cpp--split-program ()
+  "Resolve the llama-gguf-split executable path.
+Uses `llama-cpp-split-program' if set, otherwise the local build."
+  (or llama-cpp-split-program
+      (expand-file-name "bin/llama-gguf-split" (llama-cpp--build-dir))))
 
 (defun llama-cpp-model-info (model)
   "Look up MODEL (a symbol) in `llama-cpp-models'. Return its plist."
@@ -303,9 +328,12 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
                 (error "Installation failed (exit code %d):\n%s" exit-code output)))))))))
 
 (defun llama-cpp--ensure-server-deps ()
-  "Check that llama-server is installed; prompt to install if not."
-  (llama-cpp--ensure-dep llama-cpp-server-program
-                         llama-cpp-install-llama-cpp-command))
+  "Check that llama-server is available; offer to build if not."
+  (let ((prog (llama-cpp--server-program)))
+    (unless (file-executable-p prog)
+      (if (yes-or-no-p "llama-server not found. Build llama.cpp from source? ")
+          (llama-cpp-build)
+        (error "llama-server is required. Set `llama-cpp-server-program' or run `llama-cpp-build'")))))
 
 (defun llama-cpp--ensure-download-deps ()
   "Check that curl is installed; prompt to install if not."
@@ -313,9 +341,61 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
                          llama-cpp-install-curl-command))
 
 (defun llama-cpp--ensure-split-dep ()
-  "Check that llama-gguf-split is installed; prompt to install if not."
-  (llama-cpp--ensure-dep llama-cpp-split-program
-                         llama-cpp-install-llama-cpp-command))
+  "Check that llama-gguf-split is available; offer to build if not."
+  (let ((prog (llama-cpp--split-program)))
+    (unless (file-executable-p prog)
+      (if (yes-or-no-p "llama-gguf-split not found. Build llama.cpp from source? ")
+          (llama-cpp-build)
+        (error "llama-gguf-split is required. Set `llama-cpp-split-program' or run `llama-cpp-build'")))))
+
+
+;; ── Build ─────────────────────────────────────────────────────────────────
+
+(defvar llama-cpp--build-buffer-name "*llama-cpp-build*"
+  "Name of the build output buffer.")
+
+;;;###autoload
+(defun llama-cpp-build ()
+  "Build llama.cpp from source into the local build directory.
+Clones the repo into <gguf-dir>/llama.cpp/src, runs cmake with
+`llama-cpp-cmake-flags', and copies binaries to <gguf-dir>/llama.cpp/bin/.
+Runs asynchronously — check *llama-cpp-build* buffer for progress."
+  (interactive)
+  (let* ((build-dir (llama-cpp--build-dir))
+         (src-dir (expand-file-name "src" build-dir))
+         (bin-dir (expand-file-name "bin" build-dir))
+         (cmake-flags (read-string "CMake flags: " llama-cpp-cmake-flags))
+         (buf (get-buffer-create llama-cpp--build-buffer-name)))
+    (setq llama-cpp-cmake-flags cmake-flags)
+    (make-directory bin-dir t)
+    (with-current-buffer buf (erase-buffer))
+    (display-buffer buf '(display-buffer-pop-up-window))
+    (message "Building llama.cpp...")
+    (make-process
+     :name "llama-cpp-build"
+     :buffer buf
+     :command
+     (list "sh" "-c"
+           (concat
+            "set -e; "
+            (if (file-exists-p (expand-file-name "CMakeLists.txt" src-dir))
+                (format "cd %s && git pull; " (shell-quote-argument src-dir))
+              (format "git clone https://github.com/ggml-org/llama.cpp %s; "
+                      (shell-quote-argument src-dir)))
+            (format "cd %s && cmake -B build %s && cmake --build build --config Release -j$(nproc 2>/dev/null || sysctl -n hw.ncpu) && "
+                    (shell-quote-argument src-dir) cmake-flags)
+            (format "cp %s/build/bin/llama-server %s && cp %s/build/bin/llama-gguf-split %s"
+                    (shell-quote-argument src-dir)
+                    (shell-quote-argument bin-dir)
+                    (shell-quote-argument src-dir)
+                    (shell-quote-argument bin-dir))))
+     :sentinel (lambda (_proc event)
+                 (cond
+                  ((string-match-p "finished" event)
+                   (message "llama.cpp build complete: %s" bin-dir))
+                  ((string-match-p "exited abnormally" event)
+                   (message "llama.cpp build failed. Check %s" llama-cpp--build-buffer-name)
+                   (pop-to-buffer llama-cpp--build-buffer-name)))))))
 
 
 ;; ── Download ─────────────────────────────────────────────────────────────
@@ -419,7 +499,7 @@ DEST is the final filename for this download, PART-FILE is the temp path."
         (make-process
          :name "llama-cpp-merge"
          :buffer (get-buffer-create llama-cpp--download-buffer-name)
-         :command (list llama-cpp-split-program
+         :command (list (llama-cpp--split-program)
                         "--merge" first-file model-path)
          :sentinel (lambda (_proc event)
                      (if (string-match-p "finished" event)
@@ -454,7 +534,7 @@ Interactively, prompt for MODEL."
          (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
          (port (llama-cpp-find-port))
          (cmd (append
-               (list llama-cpp-server-program
+               (list (llama-cpp--server-program)
                      "--no-mmap"
                      "-m" model-path
                      "-c" (number-to-string effective-ctx)
@@ -574,7 +654,7 @@ health in the background. Updates gptel backend when ready."
            (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
            (port (llama-cpp-find-port))
            (cmd (append
-                 (list llama-cpp-server-program
+                 (list (llama-cpp--server-program)
                        "--no-mmap"
                        "-m" model-path
                        "-c" (number-to-string effective-ctx)
