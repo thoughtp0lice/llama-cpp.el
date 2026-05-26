@@ -102,6 +102,18 @@ When nil, auto-detect based on hardware."
   :type 'symbol
   :group 'llama-cpp)
 
+(defcustom llama-cpp-install-llama-cpp-command
+  (cond ((eq system-type 'darwin) "brew install llama.cpp")
+        ((eq system-type 'gnu/linux) "sudo apt install llama.cpp || conda install -c conda-forge llama.cpp"))
+  "Shell command to install llama.cpp (provides llama-server and llama-gguf-split)."
+  :type 'string
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-install-hf-cli-command "pip install huggingface_hub"
+  "Shell command to install huggingface-cli."
+  :type 'string
+  :group 'llama-cpp)
+
 
 ;; ── Model Registry ──────────────────────────────────────────────────────
 
@@ -258,6 +270,40 @@ Returns `llama-cpp-default-gpu-layers' when non-nil."
          (> (count-lines (point-min) (point-max)) 1))))
 
 
+;; ── Dependency Checks ────────────────────────────────────────────────────
+
+(defun llama-cpp--ensure-dep (program install-command &optional no-error)
+  "Check that PROGRAM is installed; prompt to install via INSTALL-COMMAND if not.
+When NO-ERROR is non-nil, return nil instead of erroring on decline."
+  (if (executable-find program)
+      t
+    (if (yes-or-no-p (format "%s not found. Install with: %s? " program install-command))
+        (progn
+          (message "Installing %s..." program)
+          (let ((exit-code (call-process-shell-command install-command nil nil nil)))
+            (if (eq exit-code 0)
+                (message "%s installed successfully" program)
+              (error "Installation failed (exit code %d): %s" exit-code install-command))))
+      (if no-error
+          nil
+        (error "%s is required but not installed" program)))))
+
+(defun llama-cpp--ensure-server-deps ()
+  "Check that llama-server is installed; prompt to install if not."
+  (llama-cpp--ensure-dep llama-cpp-server-program
+                         llama-cpp-install-llama-cpp-command))
+
+(defun llama-cpp--ensure-download-deps ()
+  "Check that huggingface-cli is installed; prompt to install if not."
+  (llama-cpp--ensure-dep llama-cpp-hf-cli-program
+                         llama-cpp-install-hf-cli-command))
+
+(defun llama-cpp--ensure-split-dep ()
+  "Check that llama-gguf-split is installed; prompt to install if not."
+  (llama-cpp--ensure-dep llama-cpp-split-program
+                         llama-cpp-install-llama-cpp-command))
+
+
 ;; ── Download ─────────────────────────────────────────────────────────────
 
 ;;;###autoload
@@ -272,8 +318,7 @@ Interactively, prompt with completing-read."
          (files (plist-get info :files)))
     (if (file-exists-p model-path)
         (message "Model already downloaded: %s" model-path)
-      (unless (executable-find llama-cpp-hf-cli-program)
-        (error "huggingface-cli not found. Install with: pip install huggingface_hub"))
+      (llama-cpp--ensure-download-deps)
       (make-directory model-dir t)
       (setq llama-cpp--download-model model
             llama-cpp--download-queue (copy-sequence files))
@@ -322,8 +367,7 @@ MODEL-PATH is the final canonical path for the merged GGUF."
           (message "Download complete: %s" model-path))
       ;; Multi-file: merge with llama-gguf-split
       (let ((first-file (expand-file-name (car files) model-dir)))
-        (unless (executable-find llama-cpp-split-program)
-          (error "llama-gguf-split not found. Install llama.cpp tools."))
+        (llama-cpp--ensure-split-dep)
         (make-process
          :name "llama-cpp-merge"
          :buffer (get-buffer-create llama-cpp--download-buffer-name)
@@ -349,6 +393,7 @@ GPU-LAYERS overrides auto-detection.
 EXTRA-ARGS is a string of additional server arguments.
 Interactively, prompt for MODEL."
   (interactive (list (llama-cpp--read-model "Start server with model: ")))
+  (llama-cpp--ensure-server-deps)
   (when (and llama-cpp--process (process-live-p llama-cpp--process))
     (error "Server already running. Stop it first with `llama-cpp-stop-server'"))
   (let* ((model-path (llama-cpp-model-path model))
