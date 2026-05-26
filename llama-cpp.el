@@ -329,10 +329,21 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
 
 (defun llama-cpp--ensure-server-deps ()
   "Check that llama-server is available at the local build path.
-Never falls back to system llama-server."
+If not found, automatically start building and defer the calling action.
+Returns nil if a build was triggered (caller should abort), t if ready."
   (let ((prog (llama-cpp--server-program)))
-    (unless (file-executable-p prog)
-      (error "llama-server not found at %s. Run M-x llama-cpp-build first" prog))))
+    (if (file-executable-p prog)
+        t
+      (message "llama-server not found, building llama.cpp from source...")
+      (unless llama-cpp--action-after-build
+        (setq llama-cpp--action-after-build
+              (lambda ()
+                (if (file-executable-p (llama-cpp--server-program))
+                    (llama-cpp-start-server-async llama-cpp-default-model)
+                  (error "Build succeeded but llama-server not found at %s"
+                         (llama-cpp--server-program))))))
+      (llama-cpp-build)
+      nil)))
 
 (defun llama-cpp--ensure-download-deps ()
   "Check that curl is installed; prompt to install if not."
@@ -341,16 +352,21 @@ Never falls back to system llama-server."
 
 (defun llama-cpp--ensure-split-dep ()
   "Check that llama-gguf-split is available at the local build path.
-Never falls back to system llama-gguf-split."
+If not found, automatically start building."
   (let ((prog (llama-cpp--split-program)))
     (unless (file-executable-p prog)
-      (error "llama-gguf-split not found at %s. Run M-x llama-cpp-build first" prog))))
+      (message "llama-gguf-split not found, building llama.cpp from source...")
+      (llama-cpp-build)
+      nil)))
 
 
 ;; ── Build ─────────────────────────────────────────────────────────────────
 
 (defvar llama-cpp--build-buffer-name "*llama-cpp-build*"
   "Name of the build output buffer.")
+
+(defvar llama-cpp--action-after-build nil
+  "Function to call after a successful build, or nil.")
 
 ;;;###autoload
 (defun llama-cpp-build ()
@@ -390,8 +406,13 @@ Runs asynchronously — check *llama-cpp-build* buffer for progress."
      :sentinel (lambda (_proc event)
                  (cond
                   ((string-match-p "finished" event)
-                   (message "llama.cpp build complete: %s" bin-dir))
+                   (message "llama.cpp build complete: %s" bin-dir)
+                   (when llama-cpp--action-after-build
+                     (let ((fn llama-cpp--action-after-build))
+                       (setq llama-cpp--action-after-build nil)
+                       (funcall fn))))
                   ((string-match-p "exited abnormally" event)
+                   (setq llama-cpp--action-after-build nil)
                    (message "llama.cpp build failed. Check %s" llama-cpp--build-buffer-name)
                    (pop-to-buffer llama-cpp--build-buffer-name)))))))
 
@@ -522,46 +543,46 @@ GPU-LAYERS overrides auto-detection.
 EXTRA-ARGS is a string of additional server arguments.
 Interactively, prompt for MODEL."
   (interactive (list (llama-cpp--read-model "Start server with model: ")))
-  (llama-cpp--ensure-server-deps)
-  (when (and llama-cpp--process (process-live-p llama-cpp--process))
-    (error "Server already running. Stop it first with `llama-cpp-stop-server'"))
-  (let* ((model-path (llama-cpp-model-path model))
-         (info (llama-cpp-model-info model))
-         (effective-ctx (or ctx llama-cpp-default-ctx))
-         (effective-parallel (or parallel llama-cpp-default-parallel))
-         (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
-         (port (llama-cpp-find-port))
-         (cmd (append
-               (list (llama-cpp--server-program)
-                     "--no-mmap"
-                     "-m" model-path
-                     "-c" (number-to-string effective-ctx)
-                     "--port" (number-to-string port)
-                     "-np" (number-to-string effective-parallel))
-               (when effective-gpu
-                 (list "-ngl" (number-to-string effective-gpu)))
-               (when (plist-get info :extra-server-args)
-                 (split-string (plist-get info :extra-server-args)))
-               (when extra-args
-                 (split-string extra-args)))))
-    (unless (file-exists-p model-path)
-      (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
-    (setq llama-cpp--last-args (list :model model
-                                      :ctx effective-ctx
-                                      :parallel effective-parallel
-                                      :gpu-layers effective-gpu
-                                      :extra-args extra-args))
-    (setq llama-cpp--process
-          (make-process
-           :name "llama-server"
-           :buffer (get-buffer-create llama-cpp--server-buffer-name)
-           :command cmd
-           :sentinel #'llama-cpp--server-sentinel
-           :noquery nil))
-    (setq llama-cpp--port port
-          llama-cpp--model model)
-    (message "Starting llama-server on port %d with model %s..." port model)
-    (llama-cpp--wait-for-health-async port model)))
+  (when (llama-cpp--ensure-server-deps)
+    (when (and llama-cpp--process (process-live-p llama-cpp--process))
+      (error "Server already running. Stop it first with `llama-cpp-stop-server'"))
+    (let* ((model-path (llama-cpp-model-path model))
+           (info (llama-cpp-model-info model))
+           (effective-ctx (or ctx llama-cpp-default-ctx))
+           (effective-parallel (or parallel llama-cpp-default-parallel))
+           (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
+           (port (llama-cpp-find-port))
+           (cmd (append
+                 (list (llama-cpp--server-program)
+                       "--no-mmap"
+                       "-m" model-path
+                       "-c" (number-to-string effective-ctx)
+                       "--port" (number-to-string port)
+                       "-np" (number-to-string effective-parallel))
+                 (when effective-gpu
+                   (list "-ngl" (number-to-string effective-gpu)))
+                 (when (plist-get info :extra-server-args)
+                   (split-string (plist-get info :extra-server-args)))
+                 (when extra-args
+                   (split-string extra-args)))))
+      (unless (file-exists-p model-path)
+        (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
+      (setq llama-cpp--last-args (list :model model
+                                        :ctx effective-ctx
+                                        :parallel effective-parallel
+                                        :gpu-layers effective-gpu
+                                        :extra-args extra-args))
+      (setq llama-cpp--process
+            (make-process
+             :name "llama-server"
+             :buffer (get-buffer-create llama-cpp--server-buffer-name)
+             :command cmd
+             :sentinel #'llama-cpp--server-sentinel
+             :noquery nil))
+      (setq llama-cpp--port port
+            llama-cpp--model model)
+      (message "Starting llama-server on port %d with model %s..." port model)
+      (llama-cpp--wait-for-health-async port model))))
 
 ;;;###autoload
 (defun llama-cpp-stop-server ()
@@ -620,8 +641,10 @@ Interactively, prompt for MODEL."
 (defun llama-cpp-ensure-server ()
   "Start llama-server if not already running.
 Prompts for model selection. If the model is not downloaded, offers
-to download it first. Everything runs asynchronously — Emacs stays
-responsive. Callers can add functions to `llama-cpp--server-ready-hook'
+to download it first. If llama-server is not built, triggers a build
+and starts the server automatically when done.
+Everything runs asynchronously — Emacs stays responsive.
+Callers can add functions to `llama-cpp--server-ready-hook'
 to be notified when the server is ready."
   (interactive)
   (if (and llama-cpp--process (process-live-p llama-cpp--process))
@@ -629,7 +652,15 @@ to be notified when the server is ready."
                llama-cpp--model llama-cpp--port)
     (let ((model (llama-cpp--read-model "Start server with model: ")))
       (if (llama-cpp-model-downloaded-p model)
-          (llama-cpp-start-server-async model)
+          (progn
+            ;; Set the action so build triggers the right model
+            (setq llama-cpp--action-after-build
+                  (lambda ()
+                    (if (file-executable-p (llama-cpp--server-program))
+                        (llama-cpp-start-server-async model)
+                      (error "Build succeeded but llama-server not found at %s"
+                             (llama-cpp--server-program)))))
+            (llama-cpp-start-server-async model))
         (if (yes-or-no-p (format "Model %s not downloaded. Download now? " model))
             (progn
               (setq llama-cpp--start-after-download model)
@@ -643,45 +674,45 @@ to be notified when the server is ready."
   "Start llama-server with MODEL asynchronously.
 Like `llama-cpp-start-server' but returns immediately and polls
 health in the background. Updates gptel backend when ready."
-  (llama-cpp--ensure-server-deps)
-  (unless (and llama-cpp--process (process-live-p llama-cpp--process))
-    (let* ((model-path (llama-cpp-model-path model))
-           (info (llama-cpp-model-info model))
-           (effective-ctx (or ctx llama-cpp-default-ctx))
-           (effective-parallel (or parallel llama-cpp-default-parallel))
-           (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
-           (port (llama-cpp-find-port))
-           (cmd (append
-                 (list (llama-cpp--server-program)
-                       "--no-mmap"
-                       "-m" model-path
-                       "-c" (number-to-string effective-ctx)
-                       "--port" (number-to-string port)
-                       "-np" (number-to-string effective-parallel))
-                 (when effective-gpu
-                   (list "-ngl" (number-to-string effective-gpu)))
-                 (when (plist-get info :extra-server-args)
-                   (split-string (plist-get info :extra-server-args)))
-                 (when extra-args
-                   (split-string extra-args)))))
-      (unless (file-exists-p model-path)
-        (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
-      (setq llama-cpp--last-args (list :model model
-                                        :ctx effective-ctx
-                                        :parallel effective-parallel
-                                        :gpu-layers effective-gpu
-                                        :extra-args extra-args))
-      (setq llama-cpp--process
-            (make-process
-             :name "llama-server"
-             :buffer (get-buffer-create llama-cpp--server-buffer-name)
-             :command cmd
-             :sentinel #'llama-cpp--server-sentinel
-             :noquery nil))
-      (setq llama-cpp--port port
-            llama-cpp--model model)
-      (message "Starting llama-server on port %d with model %s..." port model)
-      (llama-cpp--wait-for-health-async port model))))
+  (when (llama-cpp--ensure-server-deps)
+    (unless (and llama-cpp--process (process-live-p llama-cpp--process))
+      (let* ((model-path (llama-cpp-model-path model))
+             (info (llama-cpp-model-info model))
+             (effective-ctx (or ctx llama-cpp-default-ctx))
+             (effective-parallel (or parallel llama-cpp-default-parallel))
+             (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
+             (port (llama-cpp-find-port))
+             (cmd (append
+                   (list (llama-cpp--server-program)
+                         "--no-mmap"
+                         "-m" model-path
+                         "-c" (number-to-string effective-ctx)
+                         "--port" (number-to-string port)
+                         "-np" (number-to-string effective-parallel))
+                   (when effective-gpu
+                     (list "-ngl" (number-to-string effective-gpu)))
+                   (when (plist-get info :extra-server-args)
+                     (split-string (plist-get info :extra-server-args)))
+                   (when extra-args
+                     (split-string extra-args)))))
+        (unless (file-exists-p model-path)
+          (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
+        (setq llama-cpp--last-args (list :model model
+                                          :ctx effective-ctx
+                                          :parallel effective-parallel
+                                          :gpu-layers effective-gpu
+                                          :extra-args extra-args))
+        (setq llama-cpp--process
+              (make-process
+               :name "llama-server"
+               :buffer (get-buffer-create llama-cpp--server-buffer-name)
+               :command cmd
+               :sentinel #'llama-cpp--server-sentinel
+               :noquery nil))
+        (setq llama-cpp--port port
+              llama-cpp--model model)
+        (message "Starting llama-server on port %d with model %s..." port model)
+        (llama-cpp--wait-for-health-async port model)))))
 
 (defun llama-cpp--wait-for-health-async (port model)
   "Poll health endpoint on PORT asynchronously.
