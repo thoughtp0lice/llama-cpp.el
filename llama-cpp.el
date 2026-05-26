@@ -77,8 +77,9 @@ When nil, auto-detect based on hardware."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-hf-cli-program "huggingface-cli"
-  "Path to the huggingface-cli executable."
+(defcustom llama-cpp-hf-cli-program "hf"
+  "Path to the HuggingFace CLI executable.
+The new `hf' command replaces the deprecated `huggingface-cli'."
   :type 'string
   :group 'llama-cpp)
 
@@ -109,8 +110,8 @@ When nil, auto-detect based on hardware."
   :type 'string
   :group 'llama-cpp)
 
-(defcustom llama-cpp-install-hf-cli-command "pip3 install huggingface_hub"
-  "Shell command to install huggingface-cli."
+(defcustom llama-cpp-install-hf-cli-command "pip3 install -U huggingface_hub"
+  "Shell command to install the HuggingFace CLI (hf)."
   :type 'string
   :group 'llama-cpp)
 
@@ -344,6 +345,7 @@ MODEL-PATH is the final canonical path for the merged GGUF."
       (make-process
        :name "llama-cpp-download"
        :buffer buffer
+       :stderr buffer
        :command (list llama-cpp-hf-cli-program
                       "download" repo file
                       "--local-dir" model-dir)
@@ -411,7 +413,7 @@ Shows a progress message and pops the download buffer on error."
       (message "Downloading %s from %s..." file repo)
       (with-current-buffer buf (erase-buffer))
       (let ((exit-code (call-process llama-cpp-hf-cli-program
-                                     nil buf nil
+                                     nil (list buf buf) nil
                                      "download" repo file
                                      "--local-dir" model-dir)))
         (unless (eq exit-code 0)
@@ -431,7 +433,7 @@ Shows a progress message and pops the download buffer on error."
       (let ((first-file (expand-file-name (car files) model-dir)))
         (message "Merging split files...")
         (let ((exit-code (call-process llama-cpp-split-program
-                                       nil buf nil
+                                       nil (list buf buf) nil
                                        "--merge" first-file model-path)))
           (unless (eq exit-code 0)
             (let ((output (with-current-buffer buf (buffer-string))))
