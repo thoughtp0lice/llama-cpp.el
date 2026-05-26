@@ -1,0 +1,603 @@
+;;; llama-cpp.el --- Local LLM inference via llama.cpp server  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2025 Linghan Zhong
+
+;; Author: Linghan Zhong
+;; Keywords: tools, ai, llm, llama, gptel
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+
+;; This file is not part of GNU Emacs.
+
+;; Commentary:
+
+;; Manage local LLM inference through llama.cpp server from within Emacs.
+;; Provides model registry, GGUF download, server lifecycle management,
+;; automatic hardware detection, and optional gptel integration.
+;;
+;; Quick start:
+;;   M-x llama-cpp-download-model  - download a GGUF model
+;;   M-x llama-cpp-start-server    - start llama-server with a model
+;;   M-x llama-cpp-stop-server     - stop the running server
+;;
+;; External tools required:
+;;   - llama-server (from llama.cpp)
+;;   - huggingface-cli (for downloads)
+;;   - llama-gguf-split (for split-file model merges)
+
+;;; Code:
+
+(require 'url)
+(require 'cl-lib)
+
+;; Optional gptel integration — declare variables to avoid byte-compile warnings
+(defvar gptel--known-backends nil)
+(defvar gptel-backend nil)
+(defvar gptel-model nil)
+(declare-function gptel-make-openai "gptel-openai")
+
+
+;; ── Customization ────────────────────────────────────────────────────────
+
+(defgroup llama-cpp nil
+  "Local LLM inference via llama.cpp server."
+  :group 'tools)
+
+(defcustom llama-cpp-gguf-dir nil
+  "Directory for storing GGUF model files.
+When nil, uses $GGUF_DIR env var or falls back to ~/.gguf."
+  :type '(choice (directory :tag "Directory")
+                 (const :tag "Use $GGUF_DIR or ~/.gguf" nil))
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-default-port 8080
+  "Default port for llama-server."
+  :type 'integer
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-default-ctx 32768
+  "Default context size for llama-server."
+  :type 'integer
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-default-parallel 1
+  "Default number of parallel sequences (-np) for llama-server."
+  :type 'integer
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-default-gpu-layers nil
+  "Default number of GPU layers (-ngl).
+When nil, auto-detect based on hardware."
+  :type '(choice (integer :tag "Number of layers")
+                 (const :tag "Auto-detect" nil))
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-server-program "llama-server"
+  "Path to the llama-server executable."
+  :type 'string
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-hf-cli-program "huggingface-cli"
+  "Path to the huggingface-cli executable."
+  :type 'string
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-split-program "llama-gguf-split"
+  "Path to the llama-gguf-split executable."
+  :type 'string
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-health-timeout 120.0
+  "Maximum seconds to wait for llama-server health check."
+  :type 'float
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-health-interval 2.0
+  "Seconds between health check polls."
+  :type 'float
+  :group 'llama-cpp)
+
+(defcustom llama-cpp-default-model 'qwen3.5-4b-q4_k_m
+  "Default model symbol for `llama-cpp-ensure-server'."
+  :type 'symbol
+  :group 'llama-cpp)
+
+
+;; ── Model Registry ──────────────────────────────────────────────────────
+
+(defvar llama-cpp--end-thinking-qwen "</think>")
+
+(defcustom llama-cpp-models
+  `((gpt-oss-120b-q8_0
+     . (:model-type "gpt-oss" :model-tag "120b"
+         :repo "bartowski/openai_gpt-oss-120b-GGUF"
+         :files ("openai_gpt-oss-120b-Q8_0/openai_gpt-oss-120b-Q8_0-00001-of-00002.gguf"
+                 "openai_gpt-oss-120b-Q8_0/openai_gpt-oss-120b-Q8_0-00002-of-00002.gguf")
+         :end-thinking-token "<|channel|>final<|message|>"))
+    (gpt-oss-120b-q4_k_m
+     . (:model-type "gpt-oss" :model-tag "120b"
+         :repo "bartowski/openai_gpt-oss-120b-GGUF"
+         :files ("openai_gpt-oss-120b-Q4_K_M/openai_gpt-oss-120b-Q4_K_M-00001-of-00002.gguf"
+                 "openai_gpt-oss-120b-Q4_K_M/openai_gpt-oss-120b-Q4_K_M-00002-of-00002.gguf")
+         :end-thinking-token "<|channel|>final<|message|>"))
+    (gpt-oss-20b-q8_0
+     . (:model-type "gpt-oss" :model-tag "20b"
+         :repo "bartowski/openai_gpt-oss-20b-GGUF"
+         :files ("openai_gpt-oss-20b-Q8_0.gguf")
+         :end-thinking-token "<|channel|>final<|message|>"))
+    (gpt-oss-20b-q4_k_m
+     . (:model-type "gpt-oss" :model-tag "20b"
+         :repo "bartowski/openai_gpt-oss-20b-GGUF"
+         :files ("openai_gpt-oss-20b-Q4_K_M.gguf")
+         :end-thinking-token "<|channel|>final<|message|>"))
+    (qwen3.5-4b-q4_k_m
+     . (:model-type "qwen3.5" :model-tag "4b"
+         :repo "bartowski/Qwen_Qwen3.5-4B-GGUF"
+         :files ("Qwen_Qwen3.5-4B-Q4_K_M.gguf")
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (qwen3.5-35b-a3b-q4_k_m
+     . (:model-type "qwen3.5" :model-tag "35b-a3b"
+         :repo "bartowski/Qwen_Qwen3.5-35B-A3B-GGUF"
+         :files ("Qwen_Qwen3.5-35B-A3B-Q4_K_M.gguf")
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (qwen3.5-35b-a3b-q8_0
+     . (:model-type "qwen3.5" :model-tag "35b-a3b"
+         :repo "bartowski/Qwen_Qwen3.5-35B-A3B-GGUF"
+         :files ("Qwen_Qwen3.5-35B-A3B-Q8_0.gguf")
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (qwen3.5-122b-a10b-q4_k_m
+     . (:model-type "qwen3.5" :model-tag "122b-a10b"
+         :repo "bartowski/Qwen_Qwen3.5-122B-A10B-GGUF"
+         :files ("Qwen_Qwen3.5-122B-A10B-Q4_K_M/Qwen_Qwen3.5-122B-A10B-Q4_K_M-00001-of-00002.gguf"
+                 "Qwen_Qwen3.5-122B-A10B-Q4_K_M/Qwen_Qwen3.5-122B-A10B-Q4_K_M-00002-of-00002.gguf")
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (qwen3.5-27b-q4_k_m
+     . (:model-type "qwen3.5" :model-tag "27b"
+         :repo "bartowski/Qwen_Qwen3.5-27B-GGUF"
+         :files ("Qwen_Qwen3.5-27B-Q4_K_M.gguf")
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (glm-4.7-flash-q8_0
+     . (:model-type "glm-4.7" :model-tag "flash"
+         :repo "bartowski/zai-org_GLM-4.7-Flash-GGUF"
+         :files ("zai-org_GLM-4.7-Flash-Q8_0.gguf")))
+    (glm-4.7-flash-q4_k_m
+     . (:model-type "glm-4.7" :model-tag "flash"
+         :repo "bartowski/zai-org_GLM-4.7-Flash-GGUF"
+         :files ("zai-org_GLM-4.7-Flash-Q4_K_M.gguf")))
+    (devstral-small-2-24b-q4_k_m
+     . (:model-type "devstral-small-2" :model-tag "24b"
+         :repo "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"
+         :files ("mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf")))
+    (devstral-small-2-24b-q8_0
+     . (:model-type "devstral-small-2" :model-tag "24b"
+         :repo "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"
+         :files ("mistralai_Devstral-Small-2-24B-Instruct-2512-Q8_0.gguf")))
+    (sera-32b-q4_k_m
+     . (:model-type "sera" :model-tag "32b"
+         :repo "mradermacher/SERA-32B-GGUF"
+         :files ("SERA-32B.Q4_K_M.gguf")))
+    (sera-32b-q8_0
+     . (:model-type "sera" :model-tag "32b"
+         :repo "mradermacher/SERA-32B-GGUF"
+         :files ("SERA-32B.Q8_0.gguf")))
+    (olmo3.1-32b-instruct-q4_k_m
+     . (:model-type "olmo3.1" :model-tag "32b-instruct"
+         :repo "bartowski/allenai_Olmo-3.1-32B-Instruct-GGUF"
+         :files ("allenai_Olmo-3.1-32B-Instruct-Q4_K_M.gguf")
+         :extra-server-args "--no-jinja --chat-template chatml"))
+    (olmo3.1-32b-think-q8_0
+     . (:model-type "olmo3.1" :model-tag "32b-think"
+         :repo "bartowski/allenai_Olmo-3.1-32B-Think-GGUF"
+         :files ("allenai_Olmo-3.1-32B-Think-Q8_0.gguf")
+         :extra-server-args "--no-jinja --chat-template chatml"
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (olmo3.1-32b-think-q4_k_m
+     . (:model-type "olmo3.1" :model-tag "32b-think"
+         :repo "bartowski/allenai_Olmo-3.1-32B-Think-GGUF"
+         :files ("allenai_Olmo-3.1-32B-Think-Q4_K_M.gguf")
+         :extra-server-args "--no-jinja --chat-template chatml"
+         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+    (nemotron-3-nano-30b-q4_k_m
+     . (:model-type "nemotron-3-nano" :model-tag "30b"
+         :repo "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
+         :files ("Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf")))
+    (granite-4.0-32b-q4_k_m
+     . (:model-type "granite-4.0" :model-tag "32b"
+         :repo "unsloth/granite-4.0-h-small-GGUF"
+         :files ("granite-4.0-h-small-Q4_K_M.gguf"))))
+  "Alist of llama.cpp GGUF model definitions.
+Each key is a symbol used as the model identifier.
+Each value is a plist with keys:
+  :model-type         String, used for directory structure
+  :model-tag          String, used for directory structure
+  :repo               HuggingFace repo ID
+  :files              List of GGUF filenames within the repo
+  :extra-server-args  Optional string of extra llama-server args
+  :end-thinking-token Optional string marking end of thinking
+
+On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
+  :type '(alist :key-type symbol :value-type plist)
+  :group 'llama-cpp)
+
+
+;; ── Internal State ───────────────────────────────────────────────────────
+
+(defvar llama-cpp--process nil
+  "Current llama-server process object, or nil.")
+
+(defvar llama-cpp--port nil
+  "Port the current llama-server is listening on.")
+
+(defvar llama-cpp--model nil
+  "Symbol of the currently loaded model, or nil.")
+
+(defvar llama-cpp--last-args nil
+  "Plist of args used for the last server start, for restart.")
+
+(defvar llama-cpp--download-queue nil
+  "Queue of remaining files to download for current model.")
+
+(defvar llama-cpp--download-model nil
+  "Symbol of the model currently being downloaded.")
+
+(defvar llama-cpp--download-buffer-name "*llama-cpp-download*"
+  "Name of the download output buffer.")
+
+(defvar llama-cpp--server-buffer-name "*llama-server*"
+  "Name of the server output buffer.")
+
+
+;; ── Helper Functions ─────────────────────────────────────────────────────
+
+(defun llama-cpp--gguf-dir ()
+  "Resolve the GGUF storage directory."
+  (or llama-cpp-gguf-dir
+      (getenv "GGUF_DIR")
+      (expand-file-name "~/.gguf")))
+
+(defun llama-cpp-model-info (model)
+  "Look up MODEL (a symbol) in `llama-cpp-models'. Return its plist."
+  (or (alist-get model llama-cpp-models)
+      (error "Model %s not found in llama-cpp-models" model)))
+
+(defun llama-cpp-model-path (model)
+  "Return the absolute path where MODEL's merged GGUF should reside."
+  (let* ((info (llama-cpp-model-info model))
+         (model-type (plist-get info :model-type))
+         (model-tag (plist-get info :model-tag)))
+    (expand-file-name
+     (concat (symbol-name model) ".gguf")
+     (expand-file-name model-tag
+                       (expand-file-name model-type
+                                         (llama-cpp--gguf-dir))))))
+
+(defun llama-cpp-model-dir (model)
+  "Return the directory containing MODEL's GGUF file."
+  (file-name-directory (llama-cpp-model-path model)))
+
+(defun llama-cpp-model-downloaded-p (model)
+  "Return non-nil if MODEL's GGUF file exists on disk."
+  (file-exists-p (llama-cpp-model-path model)))
+
+(defun llama-cpp--model-list ()
+  "Return list of model symbol names as strings for completion."
+  (mapcar (lambda (entry) (symbol-name (car entry))) llama-cpp-models))
+
+(defun llama-cpp--read-model (prompt)
+  "Read a model name from the registry with PROMPT."
+  (let ((choice (completing-read prompt (llama-cpp--model-list) nil t)))
+    (intern choice)))
+
+
+;; ── Port Detection ───────────────────────────────────────────────────────
+
+(defun llama-cpp-find-port (&optional start-port)
+  "Find the first available TCP port starting from START-PORT.
+Scans up to 100 ports. Returns the port number."
+  (let ((port (or start-port llama-cpp-default-port)))
+    (cl-loop for p from port to (+ port 99)
+             when (llama-cpp--port-available-p p)
+             return p
+             finally (error "No available port found in range %d-%d"
+                            port (+ port 99)))))
+
+(defun llama-cpp--port-available-p (port)
+  "Return non-nil if TCP PORT is available on localhost."
+  (condition-case nil
+      (let ((proc (make-network-process
+                   :name "llama-cpp-port-probe"
+                   :server t
+                   :host "localhost"
+                   :service port)))
+        (delete-process proc)
+        t)
+    (file-error nil)))
+
+
+;; ── Hardware Detection ───────────────────────────────────────────────────
+
+(defun llama-cpp-detect-gpu-layers ()
+  "Detect GPU layers based on system hardware.
+Returns an integer: 99 for Metal/CUDA/ROCm, 0 for CPU-only.
+Returns `llama-cpp-default-gpu-layers' when non-nil."
+  (or llama-cpp-default-gpu-layers
+      (cond
+       ((eq system-type 'darwin)
+        (if (string-match-p "aarch64" system-configuration)
+            99    ; Apple Silicon Metal
+          0))    ; Intel Mac
+       ((eq system-type 'gnu/linux)
+        (cond
+         ((llama-cpp--nvidia-available-p) 99)
+         ((llama-cpp--rocm-available-p) 99)
+         (t 0)))
+       (t 0))))
+
+(defun llama-cpp--nvidia-available-p ()
+  "Return non-nil if NVIDIA GPU is detected via nvidia-smi."
+  (eq 0 (call-process "nvidia-smi" nil nil nil
+                       "--query-gpu" "name" "--format" "csv,noheader")))
+
+(defun llama-cpp--rocm-available-p ()
+  "Return non-nil if AMD ROCm GPU is detected via rocm-smi."
+  (with-temp-buffer
+    (and (eq 0 (call-process "rocm-smi" nil t nil "--showid" "--csv"))
+         (> (count-lines (point-min) (point-max)) 1))))
+
+
+;; ── Download ─────────────────────────────────────────────────────────────
+
+;;;###autoload
+(defun llama-cpp-download-model (model)
+  "Download MODEL's GGUF file from HuggingFace.
+MODEL is a symbol from `llama-cpp-models'.
+Interactively, prompt with completing-read."
+  (interactive (list (llama-cpp--read-model "Download model: ")))
+  (let* ((info (llama-cpp-model-info model))
+         (model-path (llama-cpp-model-path model))
+         (model-dir (llama-cpp-model-dir model))
+         (files (plist-get info :files)))
+    (if (file-exists-p model-path)
+        (message "Model already downloaded: %s" model-path)
+      (unless (executable-find llama-cpp-hf-cli-program)
+        (error "huggingface-cli not found. Install with: pip install huggingface_hub"))
+      (make-directory model-dir t)
+      (setq llama-cpp--download-model model
+            llama-cpp--download-queue (copy-sequence files))
+      (llama-cpp--download-next-file info model-dir model-path))))
+
+(defun llama-cpp--download-next-file (info model-dir model-path)
+  "Download the next file from the download queue.
+INFO is the model plist, MODEL-DIR is the target directory,
+MODEL-PATH is the final canonical path for the merged GGUF."
+  (if (null llama-cpp--download-queue)
+      (llama-cpp--finalize-download info model-dir model-path)
+    (let* ((file (pop llama-cpp--download-queue))
+           (repo (plist-get info :repo))
+           (buffer (get-buffer-create llama-cpp--download-buffer-name)))
+      (message "Downloading %s from %s..." file repo)
+      (make-process
+       :name "llama-cpp-download"
+       :buffer buffer
+       :command (list llama-cpp-hf-cli-program
+                      "download" repo file
+                      "--local-dir" model-dir)
+       :sentinel (lambda (_proc event)
+                   (llama-cpp--download-sentinel
+                    event info model-dir model-path))))))
+
+(defun llama-cpp--download-sentinel (event info model-dir model-path)
+  "Handle download process EVENT. Continue queue or finalize."
+  (cond
+   ((string-match-p "finished\\|exited abnormally" event)
+    (if (string-match-p "exited abnormally" event)
+        (progn
+          (message "Download failed: %s" event)
+          (setq llama-cpp--download-queue nil
+                llama-cpp--download-model nil))
+      (llama-cpp--download-next-file info model-dir model-path)))))
+
+(defun llama-cpp--finalize-download (info model-dir model-path)
+  "Rename or merge downloaded files into MODEL-PATH."
+  (let ((files (plist-get info :files)))
+    (if (= (length files) 1)
+        ;; Single file: rename if needed
+        (let* ((downloaded-path (expand-file-name (car files) model-dir))
+               (canonical-name (file-name-nondirectory model-path)))
+          (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
+            (rename-file downloaded-path model-path))
+          (message "Download complete: %s" model-path))
+      ;; Multi-file: merge with llama-gguf-split
+      (let ((first-file (expand-file-name (car files) model-dir)))
+        (unless (executable-find llama-cpp-split-program)
+          (error "llama-gguf-split not found. Install llama.cpp tools."))
+        (make-process
+         :name "llama-cpp-merge"
+         :buffer (get-buffer-create llama-cpp--download-buffer-name)
+         :command (list llama-cpp-split-program
+                        "--merge" first-file model-path)
+         :sentinel (lambda (_proc event)
+                     (if (string-match-p "finished" event)
+                         (message "Merge complete: %s" model-path)
+                       (when (string-match-p "exited abnormally" event)
+                         (message "Merge failed: %s" event))))))))
+  (setq llama-cpp--download-model nil))
+
+
+;; ── Server Lifecycle ─────────────────────────────────────────────────────
+
+;;;###autoload
+(defun llama-cpp-start-server (model &optional ctx parallel gpu-layers extra-args)
+  "Start llama-server with MODEL.
+MODEL is a symbol from `llama-cpp-models'.
+CTX is context size (default `llama-cpp-default-ctx').
+PARALLEL is number of parallel slots (default `llama-cpp-default-parallel').
+GPU-LAYERS overrides auto-detection.
+EXTRA-ARGS is a string of additional server arguments.
+Interactively, prompt for MODEL."
+  (interactive (list (llama-cpp--read-model "Start server with model: ")))
+  (when (and llama-cpp--process (process-live-p llama-cpp--process))
+    (error "Server already running. Stop it first with `llama-cpp-stop-server'"))
+  (let* ((model-path (llama-cpp-model-path model))
+         (info (llama-cpp-model-info model))
+         (effective-ctx (or ctx llama-cpp-default-ctx))
+         (effective-parallel (or parallel llama-cpp-default-parallel))
+         (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
+         (port (llama-cpp-find-port))
+         (cmd (append
+               (list llama-cpp-server-program
+                     "--no-mmap"
+                     "-m" model-path
+                     "-c" (number-to-string effective-ctx)
+                     "--port" (number-to-string port)
+                     "-np" (number-to-string effective-parallel))
+               (when effective-gpu
+                 (list "-ngl" (number-to-string effective-gpu)))
+               (when (plist-get info :extra-server-args)
+                 (split-string (plist-get info :extra-server-args)))
+               (when extra-args
+                 (split-string extra-args)))))
+    (unless (file-exists-p model-path)
+      (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
+    (setq llama-cpp--last-args (list :model model
+                                      :ctx effective-ctx
+                                      :parallel effective-parallel
+                                      :gpu-layers effective-gpu
+                                      :extra-args extra-args))
+    (setq llama-cpp--process
+          (make-process
+           :name "llama-server"
+           :buffer (get-buffer-create llama-cpp--server-buffer-name)
+           :command cmd
+           :sentinel #'llama-cpp--server-sentinel
+           :noquery nil))
+    (setq llama-cpp--port port
+          llama-cpp--model model)
+    (message "Starting llama-server on port %d with model %s..." port model)
+    (llama-cpp--wait-for-health port)
+    (llama-cpp--update-gptel-backend port model)
+    (message "llama-server ready on port %d" port)))
+
+;;;###autoload
+(defun llama-cpp-stop-server ()
+  "Stop the running llama-server process."
+  (interactive)
+  (if (not llama-cpp--process)
+      (message "No llama-server running")
+    (let ((proc llama-cpp--process)
+          (pid (process-id llama-cpp--process)))
+      (signal-process pid 'TERM)
+      (cl-loop repeat 50
+               for stopped = (not (process-live-p proc))
+               while (not stopped)
+               do (accept-process-output nil 0.1)
+               finally
+               (when (not stopped)
+                 (signal-process pid 'KILL)))
+      (setq llama-cpp--process nil
+            llama-cpp--port nil
+            llama-cpp--model nil)
+      (message "llama-server stopped"))))
+
+;;;###autoload
+(defun llama-cpp-restart-server ()
+  "Restart llama-server with the last used model and args."
+  (interactive)
+  (unless llama-cpp--last-args
+    (error "No previous server start to restart"))
+  (llama-cpp-stop-server)
+  (apply #'llama-cpp-start-server
+         (plist-get llama-cpp--last-args :model)
+         (list (plist-get llama-cpp--last-args :ctx)
+               (plist-get llama-cpp--last-args :parallel)
+               (plist-get llama-cpp--last-args :gpu-layers)
+               (plist-get llama-cpp--last-args :extra-args))))
+
+;;;###autoload
+(defun llama-cpp-server-status ()
+  "Display the current llama-server status."
+  (interactive)
+  (cond
+   ((not llama-cpp--process)
+    (message "No llama-server running"))
+   ((not (process-live-p llama-cpp--process))
+    (message "llama-server process is dead (model: %s, port: %d)"
+             llama-cpp--model llama-cpp--port))
+   (t
+    (let ((health (llama-cpp--check-health llama-cpp--port)))
+      (message "llama-server: model=%s port=%d pid=%d health=%s"
+               llama-cpp--model
+               llama-cpp--port
+               (process-id llama-cpp--process)
+               (or health "unknown"))))))
+
+;;;###autoload
+(defun llama-cpp-ensure-server ()
+  "Start llama-server with `llama-cpp-default-model' if not already running."
+  (unless (and llama-cpp--process (process-live-p llama-cpp--process))
+    (llama-cpp-start-server llama-cpp-default-model)))
+
+
+;; ── Server Internals ─────────────────────────────────────────────────────
+
+(defun llama-cpp--server-sentinel (process event)
+  "Handle server PROCESS EVENT."
+  (when (string-match-p "killed\\|exited" event)
+    (unless (string-match-p "finished" event)
+      (message "llama-server exited: %s" (string-trim event)))
+    (when (eq process llama-cpp--process)
+      (setq llama-cpp--process nil
+            llama-cpp--port nil
+            llama-cpp--model nil))))
+
+(defun llama-cpp--wait-for-health (port)
+  "Poll the health endpoint on PORT until it returns 200.
+Times out after `llama-cpp-health-timeout' seconds."
+  (let ((deadline (+ (float-time) llama-cpp-health-timeout))
+        (healthy nil))
+    (while (and (not healthy)
+                (> deadline (float-time)))
+      (when (not (process-live-p llama-cpp--process))
+        (error "llama-server process died during startup. Check *llama-server* buffer"))
+      (setq healthy (llama-cpp--check-health port))
+      (unless healthy
+        (sleep-for llama-cpp-health-interval)))
+    (unless healthy
+      (error "Timed out waiting for llama-server health check on port %d" port))))
+
+(defun llama-cpp--check-health (port)
+  "Check health endpoint on PORT. Return t if healthy, nil otherwise."
+  (condition-case nil
+      (with-current-buffer
+          (url-retrieve-synchronously
+           (format "http://localhost:%d/health" port)
+           'silent nil 3)
+        (goto-char (point-min))
+        (when (re-search-forward "^HTTP/1\\.1 200" nil t)
+          t))
+    (error nil)))
+
+(defun llama-cpp--update-gptel-backend (port model)
+  "Update gptel backend to point at llama-server on PORT with MODEL.
+Only takes effect when gptel is loaded."
+  (when (featurep 'gptel)
+    (gptel-make-openai "llama-cpp"
+      :stream t
+      :protocol "http"
+      :host (format "localhost:%d" port)
+      :key "no-key"
+      :models (mapcar #'car llama-cpp-models))
+    (setq gptel-backend (alist-get "llama-cpp" gptel--known-backends
+                                   nil nil #'equal)
+          gptel-model model)))
+
+
+;; ── Cleanup ──────────────────────────────────────────────────────────────
+
+(add-hook 'kill-emacs-hook
+          (lambda ()
+            (when (and llama-cpp--process (process-live-p llama-cpp--process))
+              (llama-cpp-stop-server))))
+
+(provide 'llama-cpp)
+;;; llama-cpp.el ends here
