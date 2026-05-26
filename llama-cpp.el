@@ -328,12 +328,11 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
                 (error "Installation failed (exit code %d):\n%s" exit-code output)))))))))
 
 (defun llama-cpp--ensure-server-deps ()
-  "Check that llama-server is available; offer to build if not."
+  "Check that llama-server is available at the local build path.
+Never falls back to system llama-server."
   (let ((prog (llama-cpp--server-program)))
     (unless (file-executable-p prog)
-      (if (yes-or-no-p "llama-server not found. Build llama.cpp from source? ")
-          (llama-cpp-build)
-        (error "llama-server is required. Set `llama-cpp-server-program' or run `llama-cpp-build'")))))
+      (error "llama-server not found at %s. Run M-x llama-cpp-build first" prog))))
 
 (defun llama-cpp--ensure-download-deps ()
   "Check that curl is installed; prompt to install if not."
@@ -341,12 +340,11 @@ When NO-ERROR is non-nil, return nil instead of erroring on decline."
                          llama-cpp-install-curl-command))
 
 (defun llama-cpp--ensure-split-dep ()
-  "Check that llama-gguf-split is available; offer to build if not."
+  "Check that llama-gguf-split is available at the local build path.
+Never falls back to system llama-gguf-split."
   (let ((prog (llama-cpp--split-program)))
     (unless (file-executable-p prog)
-      (if (yes-or-no-p "llama-gguf-split not found. Build llama.cpp from source? ")
-          (llama-cpp-build)
-        (error "llama-gguf-split is required. Set `llama-cpp-split-program' or run `llama-cpp-build'")))))
+      (error "llama-gguf-split not found at %s. Run M-x llama-cpp-build first" prog))))
 
 
 ;; ── Build ─────────────────────────────────────────────────────────────────
