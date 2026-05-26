@@ -108,103 +108,16 @@ When nil, auto-detect based on hardware."
 (defvar llama-cpp--end-thinking-qwen "</think>")
 
 (defcustom llama-cpp-models
-  `((gpt-oss-120b-q8_0
-     . (:model-type "gpt-oss" :model-tag "120b"
-         :repo "bartowski/openai_gpt-oss-120b-GGUF"
-         :files ("openai_gpt-oss-120b-Q8_0/openai_gpt-oss-120b-Q8_0-00001-of-00002.gguf"
-                 "openai_gpt-oss-120b-Q8_0/openai_gpt-oss-120b-Q8_0-00002-of-00002.gguf")
-         :end-thinking-token "<|channel|>final<|message|>"))
-    (gpt-oss-120b-q4_k_m
-     . (:model-type "gpt-oss" :model-tag "120b"
-         :repo "bartowski/openai_gpt-oss-120b-GGUF"
-         :files ("openai_gpt-oss-120b-Q4_K_M/openai_gpt-oss-120b-Q4_K_M-00001-of-00002.gguf"
-                 "openai_gpt-oss-120b-Q4_K_M/openai_gpt-oss-120b-Q4_K_M-00002-of-00002.gguf")
-         :end-thinking-token "<|channel|>final<|message|>"))
-    (gpt-oss-20b-q8_0
-     . (:model-type "gpt-oss" :model-tag "20b"
-         :repo "bartowski/openai_gpt-oss-20b-GGUF"
-         :files ("openai_gpt-oss-20b-Q8_0.gguf")
-         :end-thinking-token "<|channel|>final<|message|>"))
-    (gpt-oss-20b-q4_k_m
-     . (:model-type "gpt-oss" :model-tag "20b"
-         :repo "bartowski/openai_gpt-oss-20b-GGUF"
-         :files ("openai_gpt-oss-20b-Q4_K_M.gguf")
-         :end-thinking-token "<|channel|>final<|message|>"))
-    (qwen3.5-4b-q4_k_m
+  `((qwen3.5-4b-q4_k_m
      . (:model-type "qwen3.5" :model-tag "4b"
          :repo "bartowski/Qwen_Qwen3.5-4B-GGUF"
          :files ("Qwen_Qwen3.5-4B-Q4_K_M.gguf")
          :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (qwen3.5-35b-a3b-q4_k_m
-     . (:model-type "qwen3.5" :model-tag "35b-a3b"
-         :repo "bartowski/Qwen_Qwen3.5-35B-A3B-GGUF"
-         :files ("Qwen_Qwen3.5-35B-A3B-Q4_K_M.gguf")
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (qwen3.5-35b-a3b-q8_0
-     . (:model-type "qwen3.5" :model-tag "35b-a3b"
-         :repo "bartowski/Qwen_Qwen3.5-35B-A3B-GGUF"
-         :files ("Qwen_Qwen3.5-35B-A3B-Q8_0.gguf")
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (qwen3.5-122b-a10b-q4_k_m
-     . (:model-type "qwen3.5" :model-tag "122b-a10b"
-         :repo "bartowski/Qwen_Qwen3.5-122B-A10B-GGUF"
-         :files ("Qwen_Qwen3.5-122B-A10B-Q4_K_M/Qwen_Qwen3.5-122B-A10B-Q4_K_M-00001-of-00002.gguf"
-                 "Qwen_Qwen3.5-122B-A10B-Q4_K_M/Qwen_Qwen3.5-122B-A10B-Q4_K_M-00002-of-00002.gguf")
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (qwen3.5-27b-q4_k_m
-     . (:model-type "qwen3.5" :model-tag "27b"
-         :repo "bartowski/Qwen_Qwen3.5-27B-GGUF"
-         :files ("Qwen_Qwen3.5-27B-Q4_K_M.gguf")
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (glm-4.7-flash-q8_0
-     . (:model-type "glm-4.7" :model-tag "flash"
-         :repo "bartowski/zai-org_GLM-4.7-Flash-GGUF"
-         :files ("zai-org_GLM-4.7-Flash-Q8_0.gguf")))
-    (glm-4.7-flash-q4_k_m
-     . (:model-type "glm-4.7" :model-tag "flash"
-         :repo "bartowski/zai-org_GLM-4.7-Flash-GGUF"
-         :files ("zai-org_GLM-4.7-Flash-Q4_K_M.gguf")))
-    (devstral-small-2-24b-q4_k_m
-     . (:model-type "devstral-small-2" :model-tag "24b"
-         :repo "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"
-         :files ("mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf")))
-    (devstral-small-2-24b-q8_0
-     . (:model-type "devstral-small-2" :model-tag "24b"
-         :repo "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"
-         :files ("mistralai_Devstral-Small-2-24B-Instruct-2512-Q8_0.gguf")))
-    (sera-32b-q4_k_m
-     . (:model-type "sera" :model-tag "32b"
-         :repo "mradermacher/SERA-32B-GGUF"
-         :files ("SERA-32B.Q4_K_M.gguf")))
-    (sera-32b-q8_0
-     . (:model-type "sera" :model-tag "32b"
-         :repo "mradermacher/SERA-32B-GGUF"
-         :files ("SERA-32B.Q8_0.gguf")))
-    (olmo3.1-32b-instruct-q4_k_m
-     . (:model-type "olmo3.1" :model-tag "32b-instruct"
-         :repo "bartowski/allenai_Olmo-3.1-32B-Instruct-GGUF"
-         :files ("allenai_Olmo-3.1-32B-Instruct-Q4_K_M.gguf")
-         :extra-server-args "--no-jinja --chat-template chatml"))
-    (olmo3.1-32b-think-q8_0
-     . (:model-type "olmo3.1" :model-tag "32b-think"
-         :repo "bartowski/allenai_Olmo-3.1-32B-Think-GGUF"
-         :files ("allenai_Olmo-3.1-32B-Think-Q8_0.gguf")
-         :extra-server-args "--no-jinja --chat-template chatml"
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (olmo3.1-32b-think-q4_k_m
-     . (:model-type "olmo3.1" :model-tag "32b-think"
-         :repo "bartowski/allenai_Olmo-3.1-32B-Think-GGUF"
-         :files ("allenai_Olmo-3.1-32B-Think-Q4_K_M.gguf")
-         :extra-server-args "--no-jinja --chat-template chatml"
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
-    (nemotron-3-nano-30b-q4_k_m
-     . (:model-type "nemotron-3-nano" :model-tag "30b"
-         :repo "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
-         :files ("Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf")))
-    (granite-4.0-32b-q4_k_m
-     . (:model-type "granite-4.0" :model-tag "32b"
-         :repo "unsloth/granite-4.0-h-small-GGUF"
-         :files ("granite-4.0-h-small-Q4_K_M.gguf"))))
+    (gpt-oss-20b-q8_0
+     . (:model-type "gpt-oss" :model-tag "20b"
+         :repo "bartowski/openai_gpt-oss-20b-GGUF"
+         :files ("openai_gpt-oss-20b-Q8_0.gguf")
+         :end-thinking-token "<|channel|>final<|message|>")))
   "Alist of llama.cpp GGUF model definitions.
 Each key is a symbol used as the model identifier.
 Each value is a plist with keys:
