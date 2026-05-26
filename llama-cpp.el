@@ -344,18 +344,44 @@ MODEL-PATH is the final canonical path for the merged GGUF."
       (llama-cpp--finalize-download info model-dir model-path)
     (let* ((file (pop llama-cpp--download-queue))
            (repo (plist-get info :repo))
-           (buffer (get-buffer-create llama-cpp--download-buffer-name)))
+           (buf (get-buffer-create llama-cpp--download-buffer-name)))
+      (with-current-buffer buf (erase-buffer))
+      (display-buffer buf '(display-buffer-pop-up-window))
       (message "Downloading %s from %s..." file repo)
-      (make-process
-       :name "llama-cpp-download"
-       :buffer buffer
-       :stderr buffer
-       :command (list llama-cpp-hf-cli-program
-                      "download" repo file
-                      "--local-dir" model-dir)
-       :sentinel (lambda (_proc event)
-                   (llama-cpp--download-sentinel
-                    event info model-dir model-path))))))
+      (let ((proc (make-process
+                   :name "llama-cpp-download"
+                   :buffer buf
+                   :command (list llama-cpp-hf-cli-program
+                                  "download" repo file
+                                  "--local-dir" model-dir)
+                   :sentinel (lambda (_proc event)
+                               (llama-cpp--download-sentinel
+                                event info model-dir model-path))
+                   :filter #'llama-cpp--download-filter)))
+        (set-process-sentinel proc
+                              (lambda (_proc event)
+                                (llama-cpp--download-sentinel
+                                 event info model-dir model-path)))))))
+
+(defun llama-cpp--download-filter (proc output)
+  "Process filter for download. Handle \\r progress bars from hf CLI."
+  (when (buffer-live-p (process-buffer proc))
+    (with-current-buffer (process-buffer proc)
+      (let ((inhibit-read-only t))
+        ;; If output contains \r, replace the last line
+        (if (string-match-p "\r" output)
+            (let ((lines (split-string output "\r" t)))
+              ;; Delete the last line (it's about to be overwritten)
+              (when (> (buffer-size) 0)
+                (goto-char (point-max))
+                (delete-region (line-beginning-position) (point)))
+              ;; Insert the final segment (latest progress)
+              (dolist (line lines)
+                (unless (string-empty-p line)
+                  (goto-char (point-max))
+                  (insert line))))
+          (goto-char (point-max))
+          (insert output))))))
 
 (defun llama-cpp--download-sentinel (event info model-dir model-path)
   "Handle download process EVENT. Continue queue or finalize."
