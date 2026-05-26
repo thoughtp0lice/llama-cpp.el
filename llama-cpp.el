@@ -491,9 +491,73 @@ Interactively, prompt for MODEL."
 
 ;;;###autoload
 (defun llama-cpp-ensure-server ()
-  "Start llama-server with `llama-cpp-default-model' if not already running."
+  "Start llama-server with `llama-cpp-default-model' if not already running.
+When called non-interactively (e.g. via advice), starts the server
+asynchronously so Emacs is not blocked."
   (unless (and llama-cpp--process (process-live-p llama-cpp--process))
-    (llama-cpp-start-server llama-cpp-default-model)))
+    (if (called-interactively-p 'any)
+        (llama-cpp-start-server llama-cpp-default-model)
+      (llama-cpp-start-server-async llama-cpp-default-model))))
+
+
+;; ── Async Server Start ──────────────────────────────────────────────────
+
+(defun llama-cpp-start-server-async (model &optional ctx parallel gpu-layers extra-args)
+  "Start llama-server with MODEL asynchronously.
+Like `llama-cpp-start-server' but returns immediately and polls
+health in the background. Updates gptel backend when ready."
+  (llama-cpp--ensure-server-deps)
+  (unless (and llama-cpp--process (process-live-p llama-cpp--process))
+    (let* ((model-path (llama-cpp-model-path model))
+           (info (llama-cpp-model-info model))
+           (effective-ctx (or ctx llama-cpp-default-ctx))
+           (effective-parallel (or parallel llama-cpp-default-parallel))
+           (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
+           (port (llama-cpp-find-port))
+           (cmd (append
+                 (list llama-cpp-server-program
+                       "--no-mmap"
+                       "-m" model-path
+                       "-c" (number-to-string effective-ctx)
+                       "--port" (number-to-string port)
+                       "-np" (number-to-string effective-parallel))
+                 (when effective-gpu
+                   (list "-ngl" (number-to-string effective-gpu)))
+                 (when (plist-get info :extra-server-args)
+                   (split-string (plist-get info :extra-server-args)))
+                 (when extra-args
+                   (split-string extra-args)))))
+      (unless (file-exists-p model-path)
+        (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
+      (setq llama-cpp--last-args (list :model model
+                                        :ctx effective-ctx
+                                        :parallel effective-parallel
+                                        :gpu-layers effective-gpu
+                                        :extra-args extra-args))
+      (setq llama-cpp--process
+            (make-process
+             :name "llama-server"
+             :buffer (get-buffer-create llama-cpp--server-buffer-name)
+             :command cmd
+             :sentinel #'llama-cpp--server-sentinel
+             :noquery nil))
+      (setq llama-cpp--port port
+            llama-cpp--model model)
+      (message "Starting llama-server on port %d with model %s..." port model)
+      (llama-cpp--wait-for-health-async port model))))
+
+(defun llama-cpp--wait-for-health-async (port model)
+  "Poll health endpoint on PORT asynchronously.
+Updates gptel backend when server is ready."
+  (cond
+   ((not (process-live-p llama-cpp--process))
+    (message "llama-server process died during startup. Check *llama-server* buffer"))
+   ((llama-cpp--check-health port)
+    (llama-cpp--update-gptel-backend port model)
+    (message "llama-server ready on port %d" port))
+   (t
+    (run-at-time llama-cpp-health-interval nil
+                 #'llama-cpp--wait-for-health-async port model))))
 
 
 ;; ── Server Internals ─────────────────────────────────────────────────────
