@@ -122,6 +122,7 @@ Used by `llama-cpp-build'. Adjust for your hardware
      . (:model-type "qwen3.5" :model-tag "4b"
          :repo "bartowski/Qwen_Qwen3.5-4B-GGUF"
          :files ("Qwen_Qwen3.5-4B-Q4_K_M.gguf")
+         :reasoning-budget 512
          :end-thinking-token ,llama-cpp--end-thinking-qwen))
     (gpt-oss-20b-q8_0
      . (:model-type "gpt-oss" :model-tag "20b"
@@ -136,6 +137,7 @@ Each value is a plist with keys:
   :repo               HuggingFace repo ID
   :files              List of GGUF filenames within the repo
   :extra-server-args  Optional string of extra llama-server args
+  :reasoning-budget   Optional integer, token budget for thinking (-1 unlimited, 0 off, N>0 cap)
   :end-thinking-token Optional string marking end of thinking
 
 On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
@@ -545,6 +547,9 @@ Interactively, prompt for MODEL."
                        "-np" (number-to-string effective-parallel))
                  (when effective-gpu
                    (list "-ngl" (number-to-string effective-gpu)))
+                 (when (plist-get info :reasoning-budget)
+                   (list "--reasoning-budget"
+                         (number-to-string (plist-get info :reasoning-budget))))
                  (when (plist-get info :extra-server-args)
                    (split-string (plist-get info :extra-server-args)))
                  (when extra-args
@@ -675,6 +680,9 @@ health in the background. Updates gptel backend when ready."
                          "-np" (number-to-string effective-parallel))
                    (when effective-gpu
                      (list "-ngl" (number-to-string effective-gpu)))
+                   (when (plist-get info :reasoning-budget)
+                     (list "--reasoning-budget"
+                           (number-to-string (plist-get info :reasoning-budget))))
                    (when (plist-get info :extra-server-args)
                      (split-string (plist-get info :extra-server-args)))
                    (when extra-args
