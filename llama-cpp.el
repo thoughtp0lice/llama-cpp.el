@@ -26,7 +26,7 @@
 ;;   M-x llama-cpp-stop-server     - stop the running server
 ;;
 ;; External tools required:
-;;   - cmake, gcc/git (for building llama.cpp)
+;;   - cmake, clang/git (for building llama.cpp)
 ;;   - curl (for GGUF downloads)
 
 ;;; Code:
@@ -115,20 +115,15 @@ Used by `llama-cpp-build'. Adjust for your hardware
 
 ;; ── Model Registry ──────────────────────────────────────────────────────
 
-(defvar llama-cpp--end-thinking-qwen "</think>")
-
 (defcustom llama-cpp-models
-  `((qwen3.5-4b-q4_k_m
+  '((qwen3.5-4b-q4_k_m
      . (:model-type "qwen3.5" :model-tag "4b"
          :repo "bartowski/Qwen_Qwen3.5-4B-GGUF"
-         :files ("Qwen_Qwen3.5-4B-Q4_K_M.gguf")
-         :reasoning-budget 512
-         :end-thinking-token ,llama-cpp--end-thinking-qwen))
+         :files ("Qwen_Qwen3.5-4B-Q4_K_M.gguf")))
     (gpt-oss-20b-q8_0
      . (:model-type "gpt-oss" :model-tag "20b"
          :repo "bartowski/openai_gpt-oss-20b-GGUF"
-         :files ("openai_gpt-oss-20b-Q8_0.gguf")
-         :end-thinking-token "<|channel|>final<|message|>")))
+         :files ("openai_gpt-oss-20b-Q8_0.gguf"))))
   "Alist of llama.cpp GGUF model definitions.
 Each key is a symbol used as the model identifier.
 Each value is a plist with keys:
@@ -137,8 +132,6 @@ Each value is a plist with keys:
   :repo               HuggingFace repo ID
   :files              List of GGUF filenames within the repo
   :extra-server-args  Optional string of extra llama-server args
-  :reasoning-budget   Optional integer, token budget for thinking (-1 unlimited, 0 off, N>0 cap)
-  :end-thinking-token Optional string marking end of thinking
 
 On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
   :type '(alist :key-type symbol :value-type plist)
@@ -177,6 +170,12 @@ no arguments and then removed from the hook.")
 
 (defvar llama-cpp--server-buffer-name "*llama-server*"
   "Name of the server output buffer.")
+
+(defvar llama-cpp--build-buffer-name "*llama-cpp-build*"
+  "Name of the build output buffer.")
+
+(defvar llama-cpp--action-after-build nil
+  "Function to call after a successful build, or nil.")
 
 
 ;; ── Helper Functions ─────────────────────────────────────────────────────
@@ -346,12 +345,6 @@ If not found, automatically start building."
 
 ;; ── Build ─────────────────────────────────────────────────────────────────
 
-(defvar llama-cpp--build-buffer-name "*llama-cpp-build*"
-  "Name of the build output buffer.")
-
-(defvar llama-cpp--action-after-build nil
-  "Function to call after a successful build, or nil.")
-
 ;;;###autoload
 (defun llama-cpp-build ()
   "Build llama.cpp from source into the local build directory.
@@ -490,7 +483,6 @@ DEST is the final filename for this download, PART-FILE is the temp path."
     (setq llama-cpp--download-model nil
           llama-cpp--start-after-download nil)
     (if (= (length files) 1)
-        ;; Single file: rename if needed
         (let* ((downloaded-path (expand-file-name (car files) model-dir))
                (canonical-name (file-name-nondirectory model-path)))
           (unless (string= (file-name-nondirectory downloaded-path) canonical-name)
@@ -498,7 +490,6 @@ DEST is the final filename for this download, PART-FILE is the temp path."
           (message "Download complete: %s" model-path)
           (when pending-start
             (llama-cpp-start-server-async pending-start)))
-      ;; Multi-file: merge with llama-gguf-split
       (let ((first-file (expand-file-name (car files) model-dir)))
         (llama-cpp--ensure-split-dep)
         (make-process
@@ -516,8 +507,23 @@ DEST is the final filename for this download, PART-FILE is the temp path."
                          (message "Merge failed: %s" event)))))))))
 
 
-
 ;; ── Server Lifecycle ─────────────────────────────────────────────────────
+
+(defun llama-cpp--build-cmd (model model-path info effective-ctx effective-parallel effective-gpu port extra-args)
+  "Build the llama-server command list."
+  (append
+   (list (llama-cpp--server-program)
+         "--no-mmap"
+         "-m" model-path
+         "-c" (number-to-string effective-ctx)
+         "--port" (number-to-string port)
+         "-np" (number-to-string effective-parallel))
+   (when effective-gpu
+     (list "-ngl" (number-to-string effective-gpu)))
+   (when (plist-get info :extra-server-args)
+     (split-string (plist-get info :extra-server-args)))
+   (when extra-args
+     (split-string extra-args))))
 
 ;;;###autoload
 (defun llama-cpp-start-server (model &optional ctx parallel gpu-layers extra-args)
@@ -538,22 +544,8 @@ Interactively, prompt for MODEL."
            (effective-parallel (or parallel llama-cpp-default-parallel))
            (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
            (port (llama-cpp-find-port))
-           (cmd (append
-                 (list (llama-cpp--server-program)
-                       "--no-mmap"
-                       "-m" model-path
-                       "-c" (number-to-string effective-ctx)
-                       "--port" (number-to-string port)
-                       "-np" (number-to-string effective-parallel))
-                 (when effective-gpu
-                   (list "-ngl" (number-to-string effective-gpu)))
-                 (when (plist-get info :reasoning-budget)
-                   (list "--reasoning-budget"
-                         (number-to-string (plist-get info :reasoning-budget))))
-                 (when (plist-get info :extra-server-args)
-                   (split-string (plist-get info :extra-server-args)))
-                 (when extra-args
-                   (split-string extra-args)))))
+           (cmd (llama-cpp--build-cmd model model-path info
+                  effective-ctx effective-parallel effective-gpu port extra-args)))
       (unless (file-exists-p model-path)
         (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
       (setq llama-cpp--last-args (list :model model
@@ -642,7 +634,6 @@ to be notified when the server is ready."
     (let ((model (llama-cpp--read-model "Start server with model: ")))
       (if (llama-cpp-model-downloaded-p model)
           (progn
-            ;; Set the action so build triggers the right model
             (setq llama-cpp--action-after-build
                   (lambda ()
                     (if (file-executable-p (llama-cpp--server-program))
@@ -671,22 +662,8 @@ health in the background. Updates gptel backend when ready."
              (effective-parallel (or parallel llama-cpp-default-parallel))
              (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
              (port (llama-cpp-find-port))
-             (cmd (append
-                   (list (llama-cpp--server-program)
-                         "--no-mmap"
-                         "-m" model-path
-                         "-c" (number-to-string effective-ctx)
-                         "--port" (number-to-string port)
-                         "-np" (number-to-string effective-parallel))
-                   (when effective-gpu
-                     (list "-ngl" (number-to-string effective-gpu)))
-                   (when (plist-get info :reasoning-budget)
-                     (list "--reasoning-budget"
-                           (number-to-string (plist-get info :reasoning-budget))))
-                   (when (plist-get info :extra-server-args)
-                     (split-string (plist-get info :extra-server-args)))
-                   (when extra-args
-                     (split-string extra-args)))))
+             (cmd (llama-cpp--build-cmd model model-path info
+                    effective-ctx effective-parallel effective-gpu port extra-args)))
         (unless (file-exists-p model-path)
           (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
         (setq llama-cpp--last-args (list :model model
