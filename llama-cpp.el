@@ -97,7 +97,7 @@ When nil, auto-detect based on hardware."
   :group 'llama-cpp)
 
 (defcustom llama-cpp-cmake-flags
-  (cond ((eq system-type 'darwin) "-DGGML_METAL=ON")
+  (cond ((eq system-type 'darwin) "-DGGML_METAL=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++")
         ((eq system-type 'gnu/linux) "-DGGML_CUDA=ON"))
   "CMake flags for building llama.cpp from source.
 Used by `llama-cpp-build'. Adjust for your hardware
