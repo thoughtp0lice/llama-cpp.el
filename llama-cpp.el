@@ -437,13 +437,15 @@ MODEL-PATH is the final canonical path for the merged GGUF."
       (make-process
        :name "llama-cpp-download"
        :buffer buf
-       :command (list llama-cpp-curl-program "-L" "--progress-bar"
-                      "-o" part-file url)
+       :command (list "sh" "-c"
+                      (format "%s -L --progress-bar -o %s %s 2>&1"
+                              (shell-quote-argument llama-cpp-curl-program)
+                              (shell-quote-argument part-file)
+                              (shell-quote-argument url)))
        :sentinel (lambda (_proc event)
                    (llama-cpp--download-sentinel
                     event info model-dir model-path dest part-file))
-       :filter #'llama-cpp--download-filter
-       :stderr buf))))
+       :filter #'llama-cpp--download-filter))))
 
 (defun llama-cpp--download-filter (proc output)
   "Process filter for download. Handle \\r progress bars from curl."
