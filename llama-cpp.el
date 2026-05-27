@@ -76,23 +76,9 @@ When nil, auto-detect based on hardware."
                  (const :tag "Auto-detect" nil))
   :group 'llama-cpp)
 
-(defcustom llama-cpp-server-program nil
-  "Path to the llama-server executable.
-When nil, resolves to <gguf-dir>/llama.cpp/bin/llama-server."
-  :type '(choice (file :tag "Executable path")
-                 (const :tag "Use local build" nil))
-  :group 'llama-cpp)
-
 (defcustom llama-cpp-curl-program "curl"
   "Path to the curl executable for downloading GGUF files."
   :type 'string
-  :group 'llama-cpp)
-
-(defcustom llama-cpp-split-program nil
-  "Path to the llama-gguf-split executable.
-When nil, resolves to <gguf-dir>/llama.cpp/bin/llama-gguf-split."
-  :type '(choice (file :tag "Executable path")
-                 (const :tag "Use local build" nil))
   :group 'llama-cpp)
 
 (defcustom llama-cpp-health-timeout 120.0
@@ -204,16 +190,12 @@ no arguments and then removed from the hook.")
   (expand-file-name "llama.cpp" (llama-cpp--gguf-dir)))
 
 (defun llama-cpp--server-program ()
-  "Resolve the llama-server executable path.
-Uses `llama-cpp-server-program' if set, otherwise the local build."
-  (or llama-cpp-server-program
-      (expand-file-name "bin/llama-server" (llama-cpp--build-dir))))
+  "Return the local llama-server executable path."
+  (expand-file-name "bin/llama-server" (llama-cpp--build-dir)))
 
 (defun llama-cpp--split-program ()
-  "Resolve the llama-gguf-split executable path.
-Uses `llama-cpp-split-program' if set, otherwise the local build."
-  (or llama-cpp-split-program
-      (expand-file-name "bin/llama-gguf-split" (llama-cpp--build-dir))))
+  "Return the local llama-gguf-split executable path."
+  (expand-file-name "bin/llama-gguf-split" (llama-cpp--build-dir)))
 
 (defun llama-cpp-model-info (model)
   "Look up MODEL (a symbol) in `llama-cpp-models'. Return its plist."
@@ -461,7 +443,7 @@ MODEL-PATH is the final canonical path for the merged GGUF."
                    (llama-cpp--download-sentinel
                     event info model-dir model-path dest part-file))
        :filter #'llama-cpp--download-filter
-       :stderr buf)))))
+       :stderr buf))))
 
 (defun llama-cpp--download-filter (proc output)
   "Process filter for download. Handle \\r progress bars from curl."
