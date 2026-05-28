@@ -96,6 +96,21 @@ When nil, auto-detect based on hardware."
   :type 'symbol
   :group 'llama-cpp)
 
+(defcustom llama-cpp-default-server-args nil
+  "Extra arguments passed to every llama-server invocation.
+Either a string (split on whitespace) or a list of strings.
+Argument order on the llama-server command line is:
+  base flags (--no-mmap, -m, -c, --port, -np, -ngl)
+  → `llama-cpp-default-server-args' (this var)
+  → the model's `:extra-server-args' in `llama-cpp-models'
+  → the EXTRA-ARGS argument passed to `llama-cpp-start-server'.
+llama.cpp's later-wins semantics mean per-model entries override
+this default, and caller-supplied args override both."
+  :type '(choice (string :tag "Args string")
+                 (repeat string)
+                 (const :tag "None" nil))
+  :group 'llama-cpp)
+
 (defcustom llama-cpp-cmake-flags
   (cond ((eq system-type 'darwin) "-DGGML_METAL=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++")
         ((eq system-type 'gnu/linux) "-DGGML_CUDA=ON"))
@@ -140,17 +155,16 @@ On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
 
 ;; ── Internal State ───────────────────────────────────────────────────────
 
-(defvar llama-cpp--process nil
-  "Current llama-server process object, or nil.")
-
-(defvar llama-cpp--port nil
-  "Port the current llama-server is listening on.")
-
-(defvar llama-cpp--model nil
-  "Symbol of the currently loaded model, or nil.")
-
-(defvar llama-cpp--last-args nil
-  "Plist of args used for the last server start, for restart.")
+(defvar llama-cpp--servers nil
+  "Alist of running llama-server instances.
+Key: model symbol from `llama-cpp-models'.
+Value: plist with keys
+  :process     The server process object.
+  :port        Integer port the server is listening on.
+  :buffer-name String name of the server stdout buffer.
+  :ready-hook  List of zero-arg functions to run when this server is
+               ready. Drained after the gptel backend is registered.
+  :last-args   Plist of args used for the last start, for restart.")
 
 (defvar llama-cpp--download-queue nil
   "Queue of remaining files to download for current model.")
@@ -158,18 +172,11 @@ On-disk layout: <gguf-dir>/<model-type>/<model-tag>/<symbol>.gguf"
 (defvar llama-cpp--download-model nil
   "Symbol of the model currently being downloaded.")
 
-(defvar llama-cpp--server-ready-hook nil
-  "Hook run when llama-server becomes ready. Each function is called with
-no arguments and then removed from the hook.")
-
 (defvar llama-cpp--start-after-download nil
   "If non-nil, start the server asynchronously after download completes.")
 
 (defvar llama-cpp--download-buffer-name "*llama-cpp-download*"
   "Name of the download output buffer.")
-
-(defvar llama-cpp--server-buffer-name "*llama-server*"
-  "Name of the server output buffer.")
 
 (defvar llama-cpp--build-buffer-name "*llama-cpp-build*"
   "Name of the build output buffer.")
@@ -232,6 +239,60 @@ no arguments and then removed from the hook.")
     (intern choice)))
 
 
+;; ── Multi-server helpers ────────────────────────────────────────────────
+
+(defun llama-cpp--server-entry (model)
+  "Return the server entry plist for MODEL, or nil."
+  (alist-get model llama-cpp--servers))
+
+(defun llama-cpp--server-running-p (model)
+  "Return non-nil if a llama-server for MODEL is live."
+  (let ((proc (plist-get (llama-cpp--server-entry model) :process)))
+    (and proc (process-live-p proc))))
+
+(defun llama-cpp--running-models ()
+  "Return list of model symbols whose llama-server is live."
+  (cl-loop for (model . _entry) in llama-cpp--servers
+           when (llama-cpp--server-running-p model)
+           collect model))
+
+(defun llama-cpp--server-buffer-name (model)
+  "Return the stdout buffer name for MODEL's llama-server."
+  (format "*llama-server:%s*" model))
+
+(defun llama-cpp--read-running-model (prompt)
+  "Read a model from currently running servers with PROMPT.
+Errors if no servers are running. Returns the single model when only
+one is running."
+  (let ((running (llama-cpp--running-models)))
+    (cond
+     ((null running) (user-error "No llama-server is running"))
+     ((= 1 (length running)) (car running))
+     (t (intern (completing-read prompt
+                                 (mapcar #'symbol-name running)
+                                 nil t))))))
+
+(defun llama-cpp-gptel-backend-name (model)
+  "Return the gptel backend name string for MODEL's llama-server."
+  (format "llama-cpp:%s" model))
+
+(defun llama-cpp-gptel-backend (model)
+  "Return the registered gptel backend object for MODEL, or nil."
+  (when (and (featurep 'gptel) (boundp 'gptel--known-backends))
+    (alist-get (llama-cpp-gptel-backend-name model)
+               gptel--known-backends nil nil #'equal)))
+
+(defun llama-cpp-add-ready-hook (model fn)
+  "Register FN to run when MODEL's llama-server is ready.
+If MODEL's server is already live, FN is called immediately."
+  (if (llama-cpp--server-running-p model)
+      (funcall fn)
+    (let ((entry (or (llama-cpp--server-entry model) '())))
+      (setf (alist-get model llama-cpp--servers)
+            (plist-put entry :ready-hook
+                       (cons fn (plist-get entry :ready-hook)))))))
+
+
 ;; ── Port Detection ───────────────────────────────────────────────────────
 
 (defun llama-cpp-find-port (&optional start-port)
@@ -245,16 +306,20 @@ Scans up to 100 ports. Returns the port number."
                             port (+ port 99)))))
 
 (defun llama-cpp--port-available-p (port)
-  "Return non-nil if TCP PORT is available on localhost."
+  "Return non-nil if TCP PORT is bindable on IPv4 127.0.0.1.
+Matches the address llama-server binds to by default, so the probe
+catches conflicts the server itself would hit. (Probing \"localhost\"
+is unreliable on macOS — it may resolve to ::1 and falsely succeed
+when IPv4 127.0.0.1 is already taken.)"
   (condition-case nil
       (let ((proc (make-network-process
                    :name "llama-cpp-port-probe"
                    :server t
-                   :host "localhost"
+                   :host "127.0.0.1"
                    :service port)))
         (delete-process proc)
         t)
-    (file-error nil)))
+    (error nil)))
 
 
 ;; ── Hardware Detection ───────────────────────────────────────────────────
@@ -509,6 +574,14 @@ DEST is the final filename for this download, PART-FILE is the temp path."
 
 ;; ── Server Lifecycle ─────────────────────────────────────────────────────
 
+(defun llama-cpp--normalize-args (args)
+  "Normalize ARGS (string or list) to a list of strings, or nil."
+  (cond
+   ((null args) nil)
+   ((stringp args) (split-string args nil t))
+   ((listp args) args)
+   (t (error "llama-cpp: server args must be string or list, got %S" args))))
+
 (defun llama-cpp--build-cmd (model model-path info effective-ctx effective-parallel effective-gpu port extra-args)
   "Build the llama-server command list."
   (append
@@ -520,10 +593,9 @@ DEST is the final filename for this download, PART-FILE is the temp path."
          "-np" (number-to-string effective-parallel))
    (when effective-gpu
      (list "-ngl" (number-to-string effective-gpu)))
-   (when (plist-get info :extra-server-args)
-     (split-string (plist-get info :extra-server-args)))
-   (when extra-args
-     (split-string extra-args))))
+   (llama-cpp--normalize-args llama-cpp-default-server-args)
+   (llama-cpp--normalize-args (plist-get info :extra-server-args))
+   (llama-cpp--normalize-args extra-args)))
 
 ;;;###autoload
 (defun llama-cpp-start-server (model &optional ctx parallel gpu-layers extra-args)
@@ -533,190 +605,221 @@ CTX is context size (default `llama-cpp-default-ctx').
 PARALLEL is number of parallel slots (default `llama-cpp-default-parallel').
 GPU-LAYERS overrides auto-detection.
 EXTRA-ARGS is a string of additional server arguments.
+Errors if a server for MODEL is already running, but a server for a
+different model may run concurrently on its own port.
 Interactively, prompt for MODEL."
   (interactive (list (llama-cpp--read-model "Start server with model: ")))
   (when (llama-cpp--ensure-server-deps)
-    (when (and llama-cpp--process (process-live-p llama-cpp--process))
-      (error "Server already running. Stop it first with `llama-cpp-stop-server'"))
+    (when (llama-cpp--server-running-p model)
+      (error "Server for %s already running on port %d. Stop it first with `llama-cpp-stop-server'"
+             model (plist-get (llama-cpp--server-entry model) :port)))
     (let* ((model-path (llama-cpp-model-path model))
            (info (llama-cpp-model-info model))
            (effective-ctx (or ctx llama-cpp-default-ctx))
            (effective-parallel (or parallel llama-cpp-default-parallel))
            (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
            (port (llama-cpp-find-port))
+           (buffer-name (llama-cpp--server-buffer-name model))
            (cmd (llama-cpp--build-cmd model model-path info
-                  effective-ctx effective-parallel effective-gpu port extra-args)))
+                  effective-ctx effective-parallel effective-gpu port extra-args))
+           (prior-hook (plist-get (llama-cpp--server-entry model) :ready-hook)))
       (unless (file-exists-p model-path)
         (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
-      (setq llama-cpp--last-args (list :model model
-                                        :ctx effective-ctx
-                                        :parallel effective-parallel
-                                        :gpu-layers effective-gpu
-                                        :extra-args extra-args))
-      (setq llama-cpp--process
-            (make-process
-             :name "llama-server"
-             :buffer (get-buffer-create llama-cpp--server-buffer-name)
-             :command cmd
-             :sentinel #'llama-cpp--server-sentinel
-             :noquery nil))
-      (setq llama-cpp--port port
-            llama-cpp--model model)
+      (let ((proc (make-process
+                   :name (format "llama-server:%s" model)
+                   :buffer (get-buffer-create buffer-name)
+                   :command cmd
+                   :sentinel #'llama-cpp--server-sentinel
+                   :noquery nil)))
+        (process-put proc 'llama-cpp-model model)
+        (setf (alist-get model llama-cpp--servers)
+              (list :process proc
+                    :port port
+                    :buffer-name buffer-name
+                    :ready-hook prior-hook
+                    :last-args (list :model model
+                                     :ctx effective-ctx
+                                     :parallel effective-parallel
+                                     :gpu-layers effective-gpu
+                                     :extra-args extra-args))))
       (message "Starting llama-server on port %d with model %s..." port model)
       (llama-cpp--wait-for-health-async port model))))
 
 ;;;###autoload
-(defun llama-cpp-stop-server ()
-  "Stop the running llama-server process."
-  (interactive)
-  (if (not llama-cpp--process)
-      (message "No llama-server running")
-    (let ((proc llama-cpp--process)
-          (pid (process-id llama-cpp--process)))
-      (signal-process pid 'TERM)
-      (cl-loop repeat 50
-               for stopped = (not (process-live-p proc))
-               while (not stopped)
-               do (accept-process-output nil 0.1)
-               finally
-               (when (not stopped)
-                 (signal-process pid 'KILL)))
-      (setq llama-cpp--process nil
-            llama-cpp--port nil
-            llama-cpp--model nil)
-      (message "llama-server stopped"))))
+(defun llama-cpp-stop-server (&optional model)
+  "Stop the llama-server for MODEL.
+Interactively, prompt among running models (or pick the only one)."
+  (interactive (list (llama-cpp--read-running-model "Stop server for: ")))
+  (let* ((entry (llama-cpp--server-entry model))
+         (proc (plist-get entry :process)))
+    (if (not (and proc (process-live-p proc)))
+        (message "No llama-server running for %s" model)
+      (let ((pid (process-id proc)))
+        (signal-process pid 'TERM)
+        (cl-loop repeat 50
+                 for stopped = (not (process-live-p proc))
+                 while (not stopped)
+                 do (accept-process-output nil 0.1)
+                 finally
+                 (when (not stopped)
+                   (signal-process pid 'KILL)))
+        ;; Sentinel normally clears the entry, but be defensive in case it
+        ;; hasn't fired yet (TERM/KILL can race).
+        (setq llama-cpp--servers (assq-delete-all model llama-cpp--servers))
+        (message "llama-server for %s stopped" model)))))
 
 ;;;###autoload
-(defun llama-cpp-restart-server ()
-  "Restart llama-server with the last used model and args."
-  (interactive)
-  (unless llama-cpp--last-args
-    (error "No previous server start to restart"))
-  (llama-cpp-stop-server)
-  (apply #'llama-cpp-start-server
-         (plist-get llama-cpp--last-args :model)
-         (list (plist-get llama-cpp--last-args :ctx)
-               (plist-get llama-cpp--last-args :parallel)
-               (plist-get llama-cpp--last-args :gpu-layers)
-               (plist-get llama-cpp--last-args :extra-args))))
+(defun llama-cpp-restart-server (&optional model)
+  "Restart MODEL's llama-server with its last used args.
+Interactively, prompt among running models."
+  (interactive (list (llama-cpp--read-running-model "Restart server for: ")))
+  (let ((args (plist-get (llama-cpp--server-entry model) :last-args)))
+    (unless args
+      (error "No previous start recorded for %s" model))
+    (llama-cpp-stop-server model)
+    (apply #'llama-cpp-start-server-async
+           (plist-get args :model)
+           (list (plist-get args :ctx)
+                 (plist-get args :parallel)
+                 (plist-get args :gpu-layers)
+                 (plist-get args :extra-args)))))
 
 ;;;###autoload
 (defun llama-cpp-server-status ()
-  "Display the current llama-server status."
+  "Display the status of every running llama-server."
   (interactive)
-  (cond
-   ((not llama-cpp--process)
-    (message "No llama-server running"))
-   ((not (process-live-p llama-cpp--process))
-    (message "llama-server process is dead (model: %s, port: %d)"
-             llama-cpp--model llama-cpp--port))
-   (t
-    (let ((health (llama-cpp--check-health llama-cpp--port)))
-      (message "llama-server: model=%s port=%d pid=%d health=%s"
-               llama-cpp--model
-               llama-cpp--port
-               (process-id llama-cpp--process)
-               (or health "unknown"))))))
+  (let ((running (llama-cpp--running-models)))
+    (if (null running)
+        (message "No llama-server running")
+      (message
+       "%s"
+       (mapconcat
+        (lambda (model)
+          (let* ((entry (llama-cpp--server-entry model))
+                 (proc (plist-get entry :process))
+                 (port (plist-get entry :port))
+                 (health (llama-cpp--check-health port)))
+            (format "%s: port=%d pid=%d health=%s"
+                    model port (process-id proc) (or health "unknown"))))
+        running "\n")))))
 
 ;;;###autoload
-(defun llama-cpp-ensure-server ()
-  "Start llama-server if not already running.
-Prompts for model selection. If the model is not downloaded, offers
-to download it first. If llama-server is not built, triggers a build
-and starts the server automatically when done.
+(defun llama-cpp-ensure-server (&optional model)
+  "Start llama-server for MODEL if not already running.
+If MODEL is nil, prompt for one. If the model is not downloaded,
+offers to download it first. If llama-server is not built, triggers
+a build and starts the server automatically when done.
 Everything runs asynchronously — Emacs stays responsive.
-Callers can add functions to `llama-cpp--server-ready-hook'
-to be notified when the server is ready."
+Callers can register zero-arg callbacks via `llama-cpp-add-ready-hook'
+to be notified when MODEL's server is ready."
   (interactive)
-  (if (and llama-cpp--process (process-live-p llama-cpp--process))
-      (message "Server already running with model %s on port %d"
-               llama-cpp--model llama-cpp--port)
-    (let ((model (llama-cpp--read-model "Start server with model: ")))
-      (if (llama-cpp-model-downloaded-p model)
-          (progn
-            (setq llama-cpp--action-after-build
-                  (lambda ()
-                    (if (file-executable-p (llama-cpp--server-program))
-                        (llama-cpp-start-server-async model)
-                      (error "Build succeeded but llama-server not found at %s"
-                             (llama-cpp--server-program)))))
-            (llama-cpp-start-server-async model))
-        (if (yes-or-no-p (format "Model %s not downloaded. Download now? " model))
-            (progn
-              (setq llama-cpp--start-after-download model)
-              (llama-cpp-download-model model))
-          (error "Model %s is required but not downloaded" model))))))
+  (let ((model (or model (llama-cpp--read-model "Ensure server for model: "))))
+    (cond
+     ((llama-cpp--server-running-p model)
+      (message "Server already running for %s on port %d"
+               model (plist-get (llama-cpp--server-entry model) :port)))
+     ((llama-cpp-model-downloaded-p model)
+      (setq llama-cpp--action-after-build
+            (lambda ()
+              (if (file-executable-p (llama-cpp--server-program))
+                  (llama-cpp-start-server-async model)
+                (error "Build succeeded but llama-server not found at %s"
+                       (llama-cpp--server-program)))))
+      (llama-cpp-start-server-async model))
+     ((yes-or-no-p (format "Model %s not downloaded. Download now? " model))
+      (setq llama-cpp--start-after-download model)
+      (llama-cpp-download-model model))
+     (t
+      (error "Model %s is required but not downloaded" model)))
+    model))
 
 
 ;; ── Async Server Start ──────────────────────────────────────────────────
 
 (defun llama-cpp-start-server-async (model &optional ctx parallel gpu-layers extra-args)
-  "Start llama-server with MODEL asynchronously.
-Like `llama-cpp-start-server' but returns immediately and polls
-health in the background. Updates gptel backend when ready."
+  "Start llama-server for MODEL asynchronously.
+Like `llama-cpp-start-server' but returns immediately and polls health
+in the background. Registers a per-model gptel backend named via
+`llama-cpp-gptel-backend-name' when ready. Does not mutate the global
+`gptel-backend' / `gptel-model'; set those buffer-locally per chat."
   (when (llama-cpp--ensure-server-deps)
-    (unless (and llama-cpp--process (process-live-p llama-cpp--process))
+    (unless (llama-cpp--server-running-p model)
       (let* ((model-path (llama-cpp-model-path model))
              (info (llama-cpp-model-info model))
              (effective-ctx (or ctx llama-cpp-default-ctx))
              (effective-parallel (or parallel llama-cpp-default-parallel))
              (effective-gpu (or gpu-layers (llama-cpp-detect-gpu-layers)))
              (port (llama-cpp-find-port))
+             (buffer-name (llama-cpp--server-buffer-name model))
              (cmd (llama-cpp--build-cmd model model-path info
-                    effective-ctx effective-parallel effective-gpu port extra-args)))
+                    effective-ctx effective-parallel effective-gpu port extra-args))
+             (prior-hook (plist-get (llama-cpp--server-entry model) :ready-hook)))
         (unless (file-exists-p model-path)
           (error "Model not downloaded: %s. Run `llama-cpp-download-model' first." model-path))
-        (setq llama-cpp--last-args (list :model model
-                                          :ctx effective-ctx
-                                          :parallel effective-parallel
-                                          :gpu-layers effective-gpu
-                                          :extra-args extra-args))
-        (setq llama-cpp--process
-              (make-process
-               :name "llama-server"
-               :buffer (get-buffer-create llama-cpp--server-buffer-name)
-               :command cmd
-               :sentinel #'llama-cpp--server-sentinel
-               :noquery nil))
-        (setq llama-cpp--port port
-              llama-cpp--model model)
+        (let ((proc (make-process
+                     :name (format "llama-server:%s" model)
+                     :buffer (get-buffer-create buffer-name)
+                     :command cmd
+                     :sentinel #'llama-cpp--server-sentinel
+                     :noquery nil)))
+          (process-put proc 'llama-cpp-model model)
+          (setf (alist-get model llama-cpp--servers)
+                (list :process proc
+                      :port port
+                      :buffer-name buffer-name
+                      :ready-hook prior-hook
+                      :last-args (list :model model
+                                       :ctx effective-ctx
+                                       :parallel effective-parallel
+                                       :gpu-layers effective-gpu
+                                       :extra-args extra-args))))
         (message "Starting llama-server on port %d with model %s..." port model)
         (llama-cpp--wait-for-health-async port model)))))
 
 (defun llama-cpp--wait-for-health-async (port model)
-  "Poll health endpoint on PORT asynchronously.
-Updates gptel backend when server is ready, then runs the ready hook."
-  (cond
-   ((not (process-live-p llama-cpp--process))
-    (message "llama-server process died during startup. Check *llama-server* buffer"))
-   ((llama-cpp--check-health port)
-    (llama-cpp--update-gptel-backend port model)
-    (message "llama-server ready on port %d" port)
-    (llama-cpp--run-ready-hook))
-   (t
-    (run-at-time llama-cpp-health-interval nil
-                 #'llama-cpp--wait-for-health-async port model))))
+  "Poll health endpoint on PORT for MODEL asynchronously.
+Registers the gptel backend when healthy, then drains the ready-hook."
+  (let* ((entry (llama-cpp--server-entry model))
+         (proc (plist-get entry :process)))
+    (cond
+     ((not (and proc (process-live-p proc)))
+      (message "llama-server for %s died during startup. Check buffer %s"
+               model (or (plist-get entry :buffer-name)
+                         (llama-cpp--server-buffer-name model)))
+      (setq llama-cpp--servers (assq-delete-all model llama-cpp--servers)))
+     ((llama-cpp--check-health port)
+      (llama-cpp--update-gptel-backend port model)
+      (message "llama-server for %s ready on port %d" model port)
+      (llama-cpp--run-ready-hook model))
+     (t
+      (run-at-time llama-cpp-health-interval nil
+                   #'llama-cpp--wait-for-health-async port model)))))
 
-(defun llama-cpp--run-ready-hook ()
-  "Run and clear `llama-cpp--server-ready-hook'."
-  (dolist (fn llama-cpp--server-ready-hook)
-    (condition-case err
-        (funcall fn)
-      (error "llama-cpp ready hook error: %s" (error-message-string err))))
-  (setq llama-cpp--server-ready-hook nil))
+(defun llama-cpp--run-ready-hook (model)
+  "Run and clear MODEL's ready-hook."
+  (let* ((entry (llama-cpp--server-entry model))
+         (hooks (plist-get entry :ready-hook)))
+    (dolist (fn hooks)
+      (condition-case err
+          (funcall fn)
+        (error
+         (message "llama-cpp ready hook error for %s: %s"
+                  model (error-message-string err)))))
+    (when entry
+      (setf (alist-get model llama-cpp--servers)
+            (plist-put entry :ready-hook nil)))))
 
 
 ;; ── Server Internals ─────────────────────────────────────────────────────
 
 (defun llama-cpp--server-sentinel (process event)
-  "Handle server PROCESS EVENT."
+  "Handle server PROCESS EVENT. Cleans up the entry for that model."
   (when (string-match-p "killed\\|exited" event)
-    (unless (string-match-p "finished" event)
-      (message "llama-server exited: %s" (string-trim event)))
-    (when (eq process llama-cpp--process)
-      (setq llama-cpp--process nil
-            llama-cpp--port nil
-            llama-cpp--model nil))))
+    (let ((model (process-get process 'llama-cpp-model)))
+      (unless (string-match-p "finished" event)
+        (message "llama-server for %s exited: %s" model (string-trim event)))
+      (when model
+        (setq llama-cpp--servers (assq-delete-all model llama-cpp--servers))))))
 
 (defun llama-cpp--check-health (port)
   "Check health endpoint on PORT. Return t if healthy, nil otherwise."
@@ -731,26 +834,113 @@ Updates gptel backend when server is ready, then runs the ready hook."
     (error nil)))
 
 (defun llama-cpp--update-gptel-backend (port model)
-  "Update gptel backend to point at llama-server on PORT with MODEL.
-Only takes effect when gptel is loaded."
+  "Register a gptel backend for MODEL pointing at llama-server on PORT.
+The backend name is `(llama-cpp-gptel-backend-name MODEL)'. Does not
+mutate global `gptel-backend' / `gptel-model'; set them buffer-locally
+per chat (see `llama-cpp-gptel-backend')."
   (when (featurep 'gptel)
-    (gptel-make-openai "llama-cpp"
+    (gptel-make-openai (llama-cpp-gptel-backend-name model)
       :stream t
       :protocol "http"
       :host (format "localhost:%d" port)
       :key "no-key"
-      :models (mapcar #'car llama-cpp-models))
-    (setq gptel-backend (alist-get "llama-cpp" gptel--known-backends
-                                   nil nil #'equal)
-          gptel-model model)))
+      :models (list model))))
+
+
+;; ── Server List UI ──────────────────────────────────────────────────────
+
+(defvar llama-cpp-list-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "k") #'llama-cpp-list-stop)
+    (define-key map (kbd "R") #'llama-cpp-list-restart)
+    (define-key map (kbd "RET") #'llama-cpp-list-show-log)
+    map)
+  "Keymap for `llama-cpp-list-mode'.")
+
+(define-derived-mode llama-cpp-list-mode tabulated-list-mode "llama-cpp"
+  "Major mode for managing running llama-server instances.
+\\{llama-cpp-list-mode-map}"
+  (setq tabulated-list-format
+        [("Model" 36 t)
+         ("Port" 6 t)
+         ("PID" 8 t)
+         ("Health" 10 t)
+         ("Buffer" 32 nil)])
+  (setq tabulated-list-padding 2)
+  (add-hook 'tabulated-list-revert-hook #'llama-cpp--list-refresh nil t)
+  (tabulated-list-init-header))
+
+(defun llama-cpp--list-entries ()
+  "Build `tabulated-list-entries' rows for every running server."
+  (mapcar
+   (lambda (model)
+     (let* ((entry (llama-cpp--server-entry model))
+            (proc (plist-get entry :process))
+            (port (plist-get entry :port))
+            (buffer-name (plist-get entry :buffer-name))
+            (health (if (llama-cpp--check-health port) "ok" "starting")))
+       (list model
+             (vector (symbol-name model)
+                     (number-to-string port)
+                     (number-to-string (process-id proc))
+                     health
+                     (or buffer-name "")))))
+   (llama-cpp--running-models)))
+
+(defun llama-cpp--list-refresh ()
+  "Repopulate the *llama-cpp-servers* buffer in place."
+  (setq tabulated-list-entries (llama-cpp--list-entries))
+  (tabulated-list-print t))
+
+;;;###autoload
+(defun llama-cpp-list-servers ()
+  "Show a buffer listing every running llama-server.
+In the buffer: \\<llama-cpp-list-mode-map>\\[llama-cpp-list-stop] stop, \
+\\[llama-cpp-list-restart] restart, \\[llama-cpp-list-show-log] show log, \
+\\<tabulated-list-mode-map>\\[revert-buffer] refresh, \\[quit-window] quit."
+  (interactive)
+  (let ((buf (get-buffer-create "*llama-cpp-servers*")))
+    (with-current-buffer buf
+      (llama-cpp-list-mode)
+      (llama-cpp--list-refresh))
+    (pop-to-buffer buf)))
+
+(defun llama-cpp-list-stop ()
+  "Stop the llama-server on the current line."
+  (interactive)
+  (let ((model (tabulated-list-get-id)))
+    (unless model (user-error "No server on this line"))
+    (when (yes-or-no-p (format "Stop llama-server for %s? " model))
+      (llama-cpp-stop-server model)
+      (llama-cpp--list-refresh))))
+
+(defun llama-cpp-list-restart ()
+  "Restart the llama-server on the current line."
+  (interactive)
+  (let ((model (tabulated-list-get-id)))
+    (unless model (user-error "No server on this line"))
+    (llama-cpp-restart-server model)
+    (llama-cpp--list-refresh)))
+
+(defun llama-cpp-list-show-log ()
+  "Pop to the stdout buffer of the llama-server on the current line."
+  (interactive)
+  (let* ((model (tabulated-list-get-id))
+         (entry (and model (llama-cpp--server-entry model)))
+         (buffer-name (plist-get entry :buffer-name)))
+    (cond
+     ((not model) (user-error "No server on this line"))
+     ((not (and buffer-name (get-buffer buffer-name)))
+      (user-error "No buffer for %s" model))
+     (t (pop-to-buffer buffer-name)))))
 
 
 ;; ── Cleanup ──────────────────────────────────────────────────────────────
 
 (add-hook 'kill-emacs-hook
           (lambda ()
-            (when (and llama-cpp--process (process-live-p llama-cpp--process))
-              (llama-cpp-stop-server))))
+            (dolist (model (llama-cpp--running-models))
+              (ignore-errors (llama-cpp-stop-server model)))))
 
 (provide 'llama-cpp)
 ;;; llama-cpp.el ends here
