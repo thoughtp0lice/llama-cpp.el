@@ -586,7 +586,6 @@ DEST is the final filename for this download, PART-FILE is the temp path."
   "Build the llama-server command list."
   (append
    (list (llama-cpp--server-program)
-         "--no-mmap"
          "-m" model-path
          "-c" (number-to-string effective-ctx)
          "--port" (number-to-string port)
